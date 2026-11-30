@@ -35,7 +35,7 @@ function(ADD_GLM TARGET_NAME)
 endfunction()
 
 function(ADD_CUDA TARGET_NAME)
-	find_package(CUDAToolkit 13.1 REQUIRED)
+	find_package(CUDAToolkit 13.2 REQUIRED)
 	find_library(CUDA_DEVRTLIB NAMES cudadevrt libcudadevrt PATHS "${CUDAToolkit_LIBRARY_DIR}")
 
 	MESSAGE(STATUS "CUDAToolkit_INCLUDE_DIRS:     " ${CUDAToolkit_INCLUDE_DIRS})

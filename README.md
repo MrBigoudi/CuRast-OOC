@@ -72,7 +72,7 @@ Create a build directory via cmake and build the software:
 ```
 cmake -DCMAKE_BUILD_TYPE=Release -B build
 make -C build
-./build/CuRast
+CUDA_PATH=/usr/local/cuda-13.2 CUDA_DEVRTLIB_PATH=/usr/local/cuda-13.2/lib64/libcudadevrt.a ./build/CuRast
 ```
 
 Main challenge: We're using the windows API for [memory mapping](./src/MappedFile.h) (easily read from files) and [unbuffered IO](./src/unsuck_platform_specific.cpp#L242) (efficiently read from files). mmap on linux should be straightforward, but what about fast sequential SSD reads without buffering overhead? io_uring?

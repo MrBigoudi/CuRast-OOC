@@ -111,7 +111,6 @@ void CuRast::inputHandling(){
 }
 
 
-#include "ooc_structures/loader.h"
 
 void CuRast::drawGUI() {
 
@@ -122,7 +121,6 @@ void CuRast::drawGUI() {
 		makeStats();
 		makeDirectStats();
 
-		LoaderGpuVersion::filesRecordUi();
 
 	}else{
 		ImVec2 kernelWindowSize = {70, 25};
@@ -357,12 +355,10 @@ void alignRight(string text) {
 	ImGui::SetCursorPosX(rightBorder - width);
 }
 
-#include "CuRast_render.h"
 #include "gui/menubar.h"
 #include "gui/toolbar.h"
 #include "gui/widget_kernels.h"
 #include "gui/widget_memory.h"
-#include "gui/widget_benchmarking.h"
 #include "gui/widget_timings.h"
 #include "gui/stats.h"
 
@@ -370,6 +366,5 @@ void CuRast::makeDevGUI(){
 	makeKernels();
 	makeMemory();
 	makeTimings();
-	makeBenchmarking();
 }
 

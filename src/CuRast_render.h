@@ -7,9 +7,6 @@
 #include "VKRenderer.h"
 #include "TextureManager.h"
 
-#include "ooc_structures/gpuVersion.h"
-#include "ooc_structures/neural.h"
-
 using namespace std;
 
 CudaVirtualMemory* cvm_framebuffer = nullptr;
@@ -51,256 +48,8 @@ void unmapCudaVk(MappedTextures& mappings){
 	cuStreamSynchronize((CUstream)CU_STREAM_DEFAULT);
 }
 
-void saveScreenshot(RenderTarget target, View view, CUdeviceptr cptr_ssaoShadebuffer, CudaModularProgram* prog_resolve){
-    uint64_t numPixels = uint64_t(target.width) * target.height;
-    CUdeviceptr cptr_screenshot = MemoryManager::alloc(numPixels * 4, "screenshot");
-
-    uint32_t backgroundColor = 0;
-    uint8_t* bgRgba = (uint8_t*)&backgroundColor;
-    bgRgba[0] = clamp(CuRastSettings::background.x * 256.0f, 0.0f, 255.0f);
-    bgRgba[1] = clamp(CuRastSettings::background.y * 256.0f, 0.0f, 255.0f);
-    bgRgba[2] = clamp(CuRastSettings::background.z * 256.0f, 0.0f, 255.0f);
-    bgRgba[3] = 255;
-
-    void* args[] = {
-        &target,
-        &cptr_screenshot,
-        &cptr_ssaoShadebuffer,
-        &CuRastSettings::enableEDL,
-        &CuRastSettings::enableSSAO,
-        &view.framebuffer->width,
-        &view.framebuffer->height,
-        &backgroundColor
-    };
-    prog_resolve->launch2D("kernel_resolve_colorbuffer_to_screenshot", args, target.width, target.height);
-
-    void* screenshot_host = nullptr;
-    cuMemAllocHost(&screenshot_host, 4 * numPixels);
-    cuMemcpyDtoH(screenshot_host, cptr_screenshot, 4 * numPixels);
-
-    string basePath = *CuRastSettings::requestScreenshot;
-    println("Screenshot path: {}", basePath);
-    stbi_flip_vertically_on_write(1);
-    stbi_write_png(basePath.c_str(), target.width, target.height, 4, screenshot_host, target.width * 4);
-
-    MemoryManager::free(cptr_screenshot);
-    cuMemFreeHost(screenshot_host);
-
-    if(CuRastSettings::useMultiScale){
-        string baseStr = basePath;
-        string oldRes  = format("res_{}x{}", target.width, target.height);
-
-        uint64_t levelOffset = 0; // in uint64_t elements
-        for(uint32_t level = 0; level < CRenderingSettings::NB_PYRAMID_LEVELS; level++){
-            uint32_t w = target.width  >> level;
-            uint32_t h = target.height >> level;
-            uint64_t levelPixels = uint64_t(w) * h;
-
-            if(level > 0){ // level 0 already saved above
-                // The colorbuffer at this level is a packed uint64_t (depth<<32 | color).
-                // Extract the lower 32 bits (RGBA color) for each pixel.
-                CUdeviceptr cptr_level = cvm_colorbuffer->cptr + levelOffset * sizeof(uint64_t);
-                CUdeviceptr cptr_rgba  = MemoryManager::alloc(levelPixels * 4, "screenshot_level");
-
-                // Reuse resolve kernel pointed at this level's sub-buffer.
-                // We need a temporary RenderTarget with adjusted width/height
-                // pointing into the pyramid offset.
-                RenderTarget level_target  = target;
-                level_target.colorbuffer   = (uint64_t*)cptr_level;
-                level_target.width         = w;
-                level_target.height        = h;
-
-				int levelW = (int)w;
-				int levelH = (int)h;
-
-                void* level_args[] = {
-                    &level_target,
-                    &cptr_rgba,
-                    &cptr_ssaoShadebuffer,
-                    &CuRastSettings::enableEDL,
-                    &CuRastSettings::enableSSAO,
-                    &levelW,
-                    &levelH,
-                    &backgroundColor
-                };
-                prog_resolve->launch2D("kernel_resolve_colorbuffer_to_screenshot",
-                    level_args, w, h);
-
-                void* host = nullptr;
-                cuMemAllocHost(&host, levelPixels * 4);
-                cuMemcpyDtoH(host, cptr_rgba, levelPixels * 4);
-
-                string newRes   = format("res_{}x{}", w, h);
-                string levelPath = baseStr;
-                levelPath.replace(levelPath.find(oldRes), oldRes.size(), newRes);
-
-                println("Screenshot path: {}", levelPath);
-                stbi_write_png(levelPath.c_str(), w, h, 4, host, w * 4);
-
-                cuMemFreeHost(host);
-                MemoryManager::free(cptr_rgba);
-            }
-
-            levelOffset += levelPixels;
-        }
-    }
-}
 
 
-void saveScreenshotDepth(RenderTarget target, CudaModularProgram* prog_resolve){
-
-    uint64_t numPixels = uint64_t(target.width) * target.height;
-    CUdeviceptr cptr_screenshot = MemoryManager::alloc(numPixels * 4, "screenshot");
-
-    void* args[] = { &target, &cptr_screenshot };
-    prog_resolve->launch2D("kernel_resolve_depthbuffer_to_screenshot", args, target.width, target.height);
-
-    void* screenshot_host = nullptr;
-    cuMemAllocHost(&screenshot_host, 4 * numPixels);
-    cuMemcpyDtoH(screenshot_host, cptr_screenshot, 4 * numPixels);
-
-    size_t lastindex = (*CuRastSettings::requestScreenshot).find_last_of(".");
-    string rawname   = (*CuRastSettings::requestScreenshot).substr(0, lastindex);
-    string basePath  = format("{}_depth.png", rawname);
-
-    println("Screenshot path: {}", basePath);
-    stbi_flip_vertically_on_write(1);
-    stbi_write_png(basePath.c_str(), target.width, target.height, 4, screenshot_host, target.width * 4);
-
-    MemoryManager::free(cptr_screenshot);
-    cuMemFreeHost(screenshot_host);
-
-    if(CuRastSettings::useMultiScale){
-        string baseStr = basePath;
-        string oldRes  = format("res_{}x{}", target.width, target.height);
-
-        uint64_t levelOffset = 0;
-        for(uint32_t level = 0; level < CRenderingSettings::NB_PYRAMID_LEVELS; level++){
-            uint32_t w = target.width  >> level;
-            uint32_t h = target.height >> level;
-            uint64_t levelPixels = uint64_t(w) * h;
-
-            if(level > 0){
-                CUdeviceptr cptr_level = cvm_colorbuffer->cptr + levelOffset * sizeof(uint64_t);
-                CUdeviceptr cptr_rgba  = MemoryManager::alloc(levelPixels * 4, "screenshot_depth_level");
-
-                RenderTarget level_target  = target;
-                level_target.colorbuffer   = (uint64_t*)cptr_level;
-                level_target.width         = w;
-                level_target.height        = h;
-
-                void* level_args[] = { &level_target, &cptr_rgba };
-                prog_resolve->launch2D("kernel_resolve_depthbuffer_to_screenshot", level_args, w, h);
-
-                void* host = nullptr;
-                cuMemAllocHost(&host, levelPixels * 4);
-                cuMemcpyDtoH(host, cptr_rgba, levelPixels * 4);
-
-                string newRes    = format("res_{}x{}", w, h);
-                string levelPath = baseStr;
-                levelPath.replace(levelPath.find(oldRes), oldRes.size(), newRes);
-
-                println("Screenshot path: {}", levelPath);
-                stbi_write_png(levelPath.c_str(), w, h, 4, host, w * 4);
-
-                cuMemFreeHost(host);
-                MemoryManager::free(cptr_rgba);
-            }
-
-            levelOffset += levelPixels;
-        }
-    }
-}
-
-
-void saveScreenshotLod(RenderTarget target, CudaModularProgram* prog_resolve){
-
-    uint64_t numPixels = uint64_t(target.width) * target.height;
-    CUdeviceptr cptr_screenshot = MemoryManager::alloc(numPixels * 4, "screenshot");
-
-    void* args[] = { &target, &cptr_screenshot };
-    prog_resolve->launch2D("kernel_resolve_lod_to_screenshot", args, target.width, target.height);
-
-    void* screenshot_host = nullptr;
-    cuMemAllocHost(&screenshot_host, 4 * numPixels);
-    cuMemcpyDtoH(screenshot_host, cptr_screenshot, 4 * numPixels);
-
-    size_t lastindex = (*CuRastSettings::requestScreenshot).find_last_of(".");
-    string rawname   = (*CuRastSettings::requestScreenshot).substr(0, lastindex);
-    string basePath  = format("{}_lod.png", rawname);
-
-    println("Screenshot path: {}", basePath);
-    stbi_flip_vertically_on_write(1);
-    stbi_write_png(basePath.c_str(), target.width, target.height, 4, screenshot_host, target.width * 4);
-
-    MemoryManager::free(cptr_screenshot);
-    cuMemFreeHost(screenshot_host);
-
-    if(CuRastSettings::useMultiScale){
-        string baseStr = basePath;
-        string oldRes  = format("res_{}x{}", target.width, target.height);
-
-        uint64_t levelOffset = 0;
-        for(uint32_t level = 0; level < CRenderingSettings::NB_PYRAMID_LEVELS; level++){
-            uint32_t w = target.width  >> level;
-            uint32_t h = target.height >> level;
-            uint64_t levelPixels = uint64_t(w) * h;
-
-            if(level > 0){
-                // LOD is stored in framebuffer (lower bits), not colorbuffer
-                CUdeviceptr cptr_level = cvm_framebuffer->cptr + levelOffset * sizeof(uint64_t);
-                CUdeviceptr cptr_rgba  = MemoryManager::alloc(levelPixels * 4, "screenshot_lod_level");
-
-                RenderTarget level_target  = target;
-                level_target.framebuffer   = (uint64_t*)cptr_level;
-                level_target.width         = w;
-                level_target.height        = h;
-
-                void* level_args[] = { &level_target, &cptr_rgba };
-                prog_resolve->launch2D("kernel_resolve_lod_to_screenshot", level_args, w, h);
-
-                void* host = nullptr;
-                cuMemAllocHost(&host, levelPixels * 4);
-                cuMemcpyDtoH(host, cptr_rgba, levelPixels * 4);
-
-                string newRes    = format("res_{}x{}", w, h);
-                string levelPath = baseStr;
-                levelPath.replace(levelPath.find(oldRes), oldRes.size(), newRes);
-
-                println("Screenshot path: {}", levelPath);
-                stbi_write_png(levelPath.c_str(), w, h, 4, host, w * 4);
-
-                cuMemFreeHost(host);
-                MemoryManager::free(cptr_rgba);
-            }
-
-            levelOffset += levelPixels;
-        }
-    }
-}
-
-
-void drawPoints(Scene* scene, View view, RenderTarget& target){
-
-	static CudaModularProgram* prog = new CudaModularProgram({"./src/kernels/points.cu"});
-
-	scene->forEach<SNCPoints>([&](SNCPoints* node){
-
-		CPointcloud cpc;
-		cpc.world     = node->transform_global;
-		if(CuRastSettings::useUnifiedMemory){
-			cpc.positions = (vec3*)node->ptr_positions;
-			cpc.colors    = (uint32_t*)node->ptr_colors;
-		} else {
-			cpc.positions = (vec3*)node->cptr_positions;
-			cpc.colors    = (uint32_t*)node->cptr_colors;
-		}
-		cpc.numPoints = node->numPoints;
-
-		prog->launch("kernel_drawPointcloud", {&cpc, &target}, cpc.numPoints);
-		
-	});
-}
 
 
 
@@ -590,46 +339,17 @@ void CuRast::draw(Scene* scene, vector<View> views){
 			uint32_t clearColor = 0xff000000;
 			float clearDepth = Infinity;
 
-			if(CuRastSettings::useMultiScale){
-				uint64_t totalPixels = 0;
-				for(uint32_t level = 0; level < CRenderingSettings::NB_PYRAMID_LEVELS; level++){
-					totalPixels += uint64_t(target.width >> level) * uint64_t(target.height >> level);
-				}
-				cvm_framebuffer->commit(totalPixels * sizeof(uint64_t));
-				cvm_colorbuffer->commit(totalPixels * sizeof(uint64_t));
-			} else {
-				cvm_framebuffer->commit(numPixels * sizeof(uint64_t));
-				cvm_colorbuffer->commit(numPixels * sizeof(uint64_t));
-			}
-
-			if(CuRastSettings::useMultiScale){
-				uint64_t levelOffset = 0;
-				for(uint32_t level = 0; level < CRenderingSettings::NB_PYRAMID_LEVELS; level++){
-					uint32_t w = target.width  >> level;
-					uint32_t h = target.height >> level;
-					uint32_t levelPixels = w * h;
-
-					CUdeviceptr fb_level = cvm_framebuffer->cptr + levelOffset * sizeof(uint64_t);
-					CUdeviceptr cb_level = cvm_colorbuffer->cptr + levelOffset * sizeof(uint64_t);
-
-					prog->launch("kernel_clearFramebuffer", {
-						&fb_level, &levelPixels, &clearColor, &clearDepth
-					}, levelPixels);
-					prog->launch("kernel_clearFramebuffer", {
-						&cb_level, &levelPixels, &clearColor, &clearDepth
-					}, levelPixels);
-
-					levelOffset += levelPixels;
-				}
-			} else {
-				// existing single clear
-				prog->launch("kernel_clearFramebuffer", {
-					&cvm_framebuffer->cptr, &numPixels, &clearColor, &clearDepth
-				}, numPixels);
-				prog->launch("kernel_clearFramebuffer", {
-					&cvm_colorbuffer->cptr, &numPixels, &clearColor, &clearDepth
-				}, numPixels);
-			}
+			cvm_framebuffer->commit(numPixels * sizeof(uint64_t));
+			cvm_colorbuffer->commit(numPixels * sizeof(uint64_t));
+			
+			// existing single clear
+			prog->launch("kernel_clearFramebuffer", {
+				&cvm_framebuffer->cptr, &numPixels, &clearColor, &clearDepth
+			}, numPixels);
+			prog->launch("kernel_clearFramebuffer", {
+				&cvm_colorbuffer->cptr, &numPixels, &clearColor, &clearDepth
+			}, numPixels);
+			
 		}
 
 		drawTrianglesVisbuffer(
@@ -788,118 +508,6 @@ void CuRast::draw(Scene* scene, vector<View> views){
 			// }
 		}
 
-		// { // TEST: Draw Heightmap
-		// 	static CudaModularProgram* prog = new CudaModularProgram({"./src/kernels/triangles_heightmap.cu",});
-
-		// 	CUdeviceptr cptr_target = prog->getGlobalsPointer("c_target");
-		// 	cuMemcpyHtoDAsync(cptr_target, &target, sizeof(target), 0);
-
-		// 	float w = settings.threshold;
-		// 	int minCells = 128;
-		// 	int maxCells = 40 * 1024;
-		// 	int numCells = (1.0f - w) * float(minCells) + w * float(maxCells);
-			
-
-		// 	// int numCells = 5 * 1024;
-		// 	int blocksize = 16;
-		// 	int numBlocks = (numCells + blocksize - 1) / blocksize;
-
-		// 	void* args[] = {
-		// 		&numCells,
-		// 		&cptr_colorbuffer
-		// 	};
-
-		// 	auto custart = Timer::recordCudaTimestamp();
-
-		// 	auto res_launch = cuLaunchKernel(prog->kernels["kernel_drawHeightmap"],
-		// 		numBlocks, numBlocks, 1,
-		// 		blocksize, blocksize, 1,
-		// 		0, 0, args, nullptr);
-
-		// 	Timer::recordDuration("kernel_drawHeightmap", custart, Timer::recordCudaTimestamp());
-		// }
-
-
-		GpuVersion::renderOctree(target);
-		if(OocSimLodSettings::IS_USING_NN && CuRastSettings::useNN){
-			NeuralNet::infer(target);
-		}
-
-
-		dvlist.push_back({"Total allocated size:    ", GpuVersion::formatMemSize(GpuVersion::totalAllocatedMemory)});
-		dvlist.push_back({"Current values:          ", std::string(42, ' ')});
-		dvlist.push_back({"    # current nodes      ", format("{:40L}  ", GpuVersionUI::currentNbNodes)});
-		dvlist.push_back({"    # current chunks     ", format("{:40L}  ", GpuVersionUI::currentNbChunks)});
-		dvlist.push_back({"    # current grids      ", format("{:40L}  ", GpuVersionUI::currentNbGrids)});
-		dvlist.push_back({"    # current points     ", format("{:40L}  ", GpuVersionUI::currentNbPoints)});
-		dvlist.push_back({"    # current voxels     ", format("{:40L}  ", GpuVersionUI::currentNbVoxels)});
-		dvlist.push_back({"    # current vis nodes  ", format("{:40L}  ", GpuVersionUI::visNbNodes)});
-		dvlist.push_back({"    # current vis points ", format("{:40L}  ", GpuVersionUI::visNbPoints)});
-		dvlist.push_back({"    # current vis voxels ", format("{:40L}  ", GpuVersionUI::visNbVoxels)});
-		dvlist.push_back({"Current update:          ", format("{:40L}  ", GpuVersionUI::nbTotalUpdates)});
-		dvlist.push_back({"    # new points         ", format("{:40L}  ", GpuVersionUI::nbNewPointsThisUpdate)});
-		dvlist.push_back({"    # new voxels         ", format("{:40L}  ", GpuVersionUI::nbNewVoxelsThisUpdate)});
-		dvlist.push_back({"    # new chunks         ", format("{:40L}  ", GpuVersionUI::nbNewChunksThisUpdate)});
-		dvlist.push_back({"    # new grids          ", format("{:40L}  ", GpuVersionUI::nbNewGridsThisUpdate)});
-		dvlist.push_back({"    # new nodes          ", format("{:40L}  ", GpuVersionUI::nbNewNodesThisUpdate)});
-		dvlist.push_back({"    # del chunks         ", format("{:40L}  ", GpuVersionUI::nbDeletedChunksThisUpdate)});
-		dvlist.push_back({"    # del grids          ", format("{:40L}  ", GpuVersionUI::nbDeletedGridsThisUpdate)});
-		dvlist.push_back({"    # del nodes          ", format("{:40L}  ", GpuVersionUI::nbDeletedNodesThisUpdate)});
-		dvlist.push_back({"    # loaded nodes       ", format("{:40L}  ", GpuVersionUI::nbLoadedNodesThisUpdate)});
-		dvlist.push_back({"    # stored nodes       ", format("{:40L}  ", GpuVersionUI::nbStoredNodesThisUpdate)});
-		dvlist.push_back({"    # split nodes        ", format("{:40L}  ", GpuVersionUI::nbSplitNodesThisUpdate)});
-		dvlist.push_back({"Total values:            ", std::string(42, ' ')});
-		dvlist.push_back({"    # total points       ", format("{:40L}  ", GpuVersionUI::nbTotalPoints)});
-		dvlist.push_back({"    # total voxels       ", format("{:40L}  ", GpuVersionUI::nbTotalVoxels)});
-		dvlist.push_back({"    # total new chunks   ", format("{:40L}  ", GpuVersionUI::nbTotalNewChunks)});
-		dvlist.push_back({"    # total new grids    ", format("{:40L}  ", GpuVersionUI::nbTotalNewGrids)});
-		dvlist.push_back({"    # total new nodes    ", format("{:40L}  ", GpuVersionUI::nbTotalNewNodes)});
-		dvlist.push_back({"    # total del chunks   ", format("{:40L}  ", GpuVersionUI::nbTotalDeletedChunks)});
-		dvlist.push_back({"    # total del grids    ", format("{:40L}  ", GpuVersionUI::nbTotalDeletedGrids)});
-		dvlist.push_back({"    # total del nodes    ", format("{:40L}  ", GpuVersionUI::nbTotalDeletedNodes)});
-		dvlist.push_back({"    # total loaded nodes ", format("{:40L}  ", GpuVersionUI::nbTotalLoadedNodes)});
-		dvlist.push_back({"    # total stored nodes ", format("{:40L}  ", GpuVersionUI::nbTotalStoredNodes)});
-		dvlist.push_back({"    # total split nodes  ", format("{:40L}  ", GpuVersionUI::nbTotalSplitNodes)});
-		dvlist.push_back({"Flow rates (per second): ", std::string(42, ' ')});
-		dvlist.push_back({"    # updates            ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
-			GpuVersionUI::maxNbUpdatesPerSecond, GpuVersionUI::minNbUpdatesPerSecond, GpuVersionUI::avgNbUpdatesPerSecond
-		)});
-		dvlist.push_back({"Flow rates (per update): ", std::string(42, ' ')});
-		dvlist.push_back({"    # new points         ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
-			GpuVersionUI::maxNbNewPointsPerUpdate, GpuVersionUI::minNbNewPointsPerUpdate, GpuVersionUI::avgNbNewPointsPerUpdate
-		)});
-		dvlist.push_back({"    # new voxels         ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
-			GpuVersionUI::maxNbNewVoxelsPerUpdate, GpuVersionUI::minNbNewVoxelsPerUpdate, GpuVersionUI::avgNbNewVoxelsPerUpdate
-		)});
-		dvlist.push_back({"    # new chunks         ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
-			GpuVersionUI::maxNbNewChunksPerUpdate, GpuVersionUI::minNbNewChunksPerUpdate, GpuVersionUI::avgNbNewChunksPerUpdate
-		)});
-		dvlist.push_back({"    # new grids          ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
-			GpuVersionUI::maxNbNewGridsPerUpdate, GpuVersionUI::minNbNewGridsPerUpdate, GpuVersionUI::avgNbNewGridsPerUpdate
-		)});
-		dvlist.push_back({"    # new nodes          ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
-			GpuVersionUI::maxNbNewNodesPerUpdate, GpuVersionUI::minNbNewNodesPerUpdate, GpuVersionUI::avgNbNewNodesPerUpdate
-		)});
-		dvlist.push_back({"    # del chunks         ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
-			GpuVersionUI::maxNbDeletedChunksPerUpdate, GpuVersionUI::minNbDeletedChunksPerUpdate, GpuVersionUI::avgNbDeletedChunksPerUpdate
-		)});
-		dvlist.push_back({"    # del grids          ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
-			GpuVersionUI::maxNbDeletedGridsPerUpdate, GpuVersionUI::minNbDeletedGridsPerUpdate, GpuVersionUI::avgNbDeletedGridsPerUpdate
-		)});
-		dvlist.push_back({"    # del nodes          ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
-			GpuVersionUI::maxNbDeletedNodesPerUpdate, GpuVersionUI::minNbDeletedNodesPerUpdate, GpuVersionUI::avgNbDeletedNodesPerUpdate
-		)});
-		dvlist.push_back({"    # loaded nodes       ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
-			GpuVersionUI::maxNbLoadedNodesPerUpdate, GpuVersionUI::minNbLoadedNodesPerUpdate, GpuVersionUI::avgNbLoadedNodesPerUpdate
-		)});
-		dvlist.push_back({"    # stored nodes       ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
-			GpuVersionUI::maxNbStoredNodesPerUpdate, GpuVersionUI::minNbStoredNodesPerUpdate, GpuVersionUI::avgNbStoredNodesPerUpdate
-		)});
-		dvlist.push_back({"    # split nodes        ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
-			GpuVersionUI::maxNbSplitNodesPerUpdate, GpuVersionUI::minNbSplitNodesPerUpdate, GpuVersionUI::avgNbSplitNodesPerUpdate
-		)});
-		
-
 
 		// SCREEN SPACE AMBIENT OCCLUSION
 		static CudaVirtualMemory* cvm_ssaoShadebuffer = MemoryManager::allocVirtualCuda(2'000'000'000, "cvm_ssaoShadebuffer");
@@ -942,12 +550,6 @@ void CuRast::draw(Scene* scene, vector<View> views){
 				&backgroundColor
 			};
 			prog->launch2D("kernel_resolve_colorbuffer_to_opengl_2D", args, target.width, target.height);
-		}
-
-		if(CuRastSettings::requestScreenshot){
-			saveScreenshot(target, view, cvm_ssaoShadebuffer->cptr, prog);
-			saveScreenshotDepth(target, prog);
-			saveScreenshotLod(target, prog);
 		}
 
 		unmapCudaVk(mappings);

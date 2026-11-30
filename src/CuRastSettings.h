@@ -3,30 +3,7 @@
 #include "kernels/HostDeviceInterface.h"
 
 struct CuRastSettings{
-	static inline bool showBoundingBoxes = false;
-	static inline bool bruteForceRendering = false;
-	static inline int32_t debugLodToRender = -1;
-	static inline int32_t voxelsPointsPerAxis = 1;
-	static inline float minPixelSpan = 64.;
-	static inline bool voxelsDebugColor = false;
-	static inline bool freeOldOctreeMemoryOnGPU = false;
-	static inline bool autoFreeOldOctreeMemoryOnGPU = true;
-	static inline bool storeOctree = false;
-	static inline bool loadOctree = false;
-	static inline bool useUnifiedMemory = false;
-	static inline bool getGpuMemoryUsage = false;
-	static inline int32_t firstScreenshotValue = 2;
-	static inline int32_t lastScreenshotValue = 5;
-	static inline bool tryToCenterTarget = false;
-	static inline float tryToCenterTargetDiagonal = 0.5f;
-	// Render the lower pyramid levels too. Managed automatically while the NN is
-	// used (NeuralNet::sync_rendering_settings) and by the screenshot code.
-	static inline bool useMultiScale = false;
-	// Run the hole-filling network on every frame (needs a loaded model)
-	static inline bool useNN = false;
-
-	static inline bool showVisibleNodes = false;
-	static inline bool freezeVisibleNodes = false;
+	static inline vec4 background = {1.0f, 1.0f, 1.0f, 1.0f};
 
 	static inline bool enableEDL = true;
 	static inline bool enableFrustumCulling = true;
@@ -38,7 +15,6 @@ struct CuRastSettings{
 	static inline bool showStats = false;
 	static inline bool showOverlay = true;
 	static inline bool showInset = false;
-	static inline bool showBenchmarking = false;
 	static inline int supersamplingFactor = 1;
 
 	static inline bool enableLinearInterpolation = true;
@@ -50,7 +26,6 @@ struct CuRastSettings{
 	static inline bool disableInstancing = false;
 	static inline bool enableObjectPicking = false;
 	static inline shared_ptr<string> requestScreenshot = nullptr; // Set to path of screenshot, or empty string for auto path
-	static inline vec4 background = {1.0f, 1.0f, 1.0f, 1.0f};
 
 
 	static inline DisplayAttribute displayAttribute = DisplayAttribute::TEXTURE;
