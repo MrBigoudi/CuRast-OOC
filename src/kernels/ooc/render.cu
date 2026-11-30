@@ -957,7 +957,7 @@ void drawEvictedNode(
     CRenderingSettings settings,
     const CVoxelSplatSettings& splat,
     CIdAABB node_id,
-    const CPoint* points, uint32_t nb_points,
+    const CPackedPoint* points, uint32_t nb_points,
     const CVoxel* voxels, uint32_t nb_voxels
 ){
     auto block = cg::this_thread_block();
@@ -968,15 +968,16 @@ void drawEvictedNode(
     const bool is_cut = !is_large && isCutForDeviceRendering(target, settings, node_id);
     if(!is_large && !is_cut){return;}
 
+    // The points and the voxels are both relative to the box of the node
+    const CAABB& aabb = globalVariables.relationshipMap[node_id].aabb;
     for(uint32_t i = thread_id; i < nb_points; i += nb_threads_per_block){
         // For dataset creation
         if(i % settings.draw_every_x_points != 0){continue;}
-        const CPoint& point = points[i];
-        drawPoint(target, settings, point.position, point.color);
+        const CPackedPoint point = points[i];
+        drawPoint(target, settings, point.getPosition(aabb), point.color);
     }
 
     if(is_cut){
-        const CAABB& aabb = globalVariables.relationshipMap[node_id].aabb;
         const float cell_size = voxelCellSize(aabb);
         for(uint32_t i = thread_id; i < nb_voxels; i += nb_threads_per_block){
             // For dataset creation

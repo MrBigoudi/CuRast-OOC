@@ -222,16 +222,17 @@ void kernel_prepare_store_part_1_filling_buffers(){
                 }
             }
 
-            CPoint* exchanged_points = globalVariables.exchangedPoints[shExchangedIndex];
+            CPackedPoint* exchanged_points = globalVariables.exchangedPoints[shExchangedIndex];
             CVoxel* exchanged_voxels = globalVariables.exchangedVoxels[shExchangedIndex];
 
-            // Storing node points
+            // Storing node points: they are final in this node from now on (a node that splits later
+            // keeps its stored points), so they are packed in its box here, once (see `CPackedPoint')
             CPointChunk* cur_chunk = node->points;
             uint32_t cur_point_index = thread_id;
             while(cur_chunk){
                 for(uint32_t i = thread_id; i < cur_chunk->size; i += nb_threads_per_block){
                     const CPoint& cur_point = cur_chunk->points[i];
-                    exchanged_points[cur_point_index] = cur_point;
+                    exchanged_points[cur_point_index] = CPackedPoint::encode(aabb, cur_point);
                     cur_point_index += nb_threads_per_block;
                 }
                 cur_chunk = cur_chunk->next;
@@ -292,7 +293,7 @@ void kernel_prepare_store_part_1_filling_buffers(){
             }
             __syncthreads(); // The exchange slot is complete and the retain decision is shared
             if(shIsRetained){
-                CPoint* retained_points = globalVariables.retainedEvictedPoints + shRetainPointsOffset;
+                CPackedPoint* retained_points = globalVariables.retainedEvictedPoints + shRetainPointsOffset;
                 for(uint32_t i = thread_id; i < shRetainNbPoints; i += nb_threads_per_block){
                     retained_points[i] = exchanged_points[i];
                 }

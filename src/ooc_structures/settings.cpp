@@ -339,6 +339,9 @@ void OocSimLodSettings::init_default(){
     const double leaf_chunks = std::ceil(leaf / NB_POINTS_PER_CHUNK);
     const double leaf_voxel_chunks = std::ceil(leaf / NB_VOXELS_PER_CHUNK);
     const double point_bytes = sizeof(CPoint);
+    // A point once it left the device octree (exchange buffers, retained copies, host cache, files):
+    // packed in the box of its node (`CPackedPoint')
+    const double packed_point_bytes = sizeof(CPackedPoint);
     const double voxel_bytes = sizeof(CVoxel);
 
     // ===================================================================================================
@@ -360,9 +363,9 @@ void OocSimLodSettings::init_default(){
     const double node_id_bytes = sizeof(CGlobalVariables::Relationship) + sizeof(uint32_t)
         + 2.0 * (2.0 * sizeof(CIdAABB) + sizeof(float)) + 2.0 * sizeof(uint8_t) + sizeof(CIdAABB);
     // Rendering budget element: the two published buffers (double buffering) + the retained copies of
-    // the evicted nodes (a fraction of the budgets, see `EVICTION_RETAIN_BUDGET_FRACTION'): 36 bytes
-    // per point, 18 per voxel
-    const double rendered_point_bytes = (2.0 + EVICTION_RETAIN_BUDGET_FRACTION) * point_bytes;
+    // the evicted nodes (a fraction of the budgets, see `EVICTION_RETAIN_BUDGET_FRACTION'; packed
+    // points): 34 bytes per point, 18 per voxel
+    const double rendered_point_bytes = 2.0 * point_bytes + EVICTION_RETAIN_BUDGET_FRACTION * packed_point_bytes;
     const double rendered_voxel_bytes = (2.0 + EVICTION_RETAIN_BUDGET_FRACTION) * voxel_bytes;
     // Node of the rendered voxels: one segment per node drawn (at most one per node id, at most one
     // per voxel) and one tile entry per RENDERED_VOXELS_TILE_SIZE voxels, double buffered
@@ -373,7 +376,7 @@ void OocSimLodSettings::init_default(){
     // grid), the small per-slot arrays (ids, parents, AABBs, children, counters, pointers, eviction
     // snapshot, `temporaryNodeBuffer') and its retained entries
     const double exchanged_voxel_chunks = std::min<double>(MAX_NB_VOXELS_CHUNKS_TO_EXCHANGE, leaf_voxel_chunks);
-    const double exchanged_node_bytes = leaf_chunks * NB_POINTS_PER_CHUNK * point_bytes
+    const double exchanged_node_bytes = leaf_chunks * NB_POINTS_PER_CHUNK * packed_point_bytes
         + exchanged_voxel_chunks * NB_VOXELS_PER_CHUNK * 2.0 * voxel_bytes
         + 2.0 * sizeof(CIdAABB) + sizeof(CAABB) + 3.0 * sizeof(uint32_t) + 3.0 * sizeof(void*)
         + sizeof(CIdAABB) + 2.0 * sizeof(uint32_t) + sizeof(COctreeNode*)
@@ -413,7 +416,7 @@ void OocSimLodSettings::init_default(){
     // 3. Rendering budgets (MAX_NB_RENDERED_*): the toml values, scaled down if they don't fit
     // ===================================================================================================
     // The budgets are a quality choice and they cost memory whatever the dataset: 25M + 8M points and
-    // as many voxels take 1.8 GB (36 bytes per point, 18 per voxel). They get at most
+    // as many voxels take 1.7 GB (34 bytes per point, 18 per voxel). They get at most
     // RENDERING_MEMORY_FRACTION (25%) of the usable memory: on a 16 GB card the toml values fit as they
     // are; on an 8 GB card they are scaled to about 70% of them, which keeps several points per pixel
     // at 1080p while leaving most of the memory to the octree. The four budgets are scaled together
@@ -596,13 +599,13 @@ void OocSimLodSettings::init_default(){
     // 8. Host memory
     // ===================================================================================================
     // The host cache (`HostStorageNode::init') pins LRU_CPU_CACHE_SIZE + 2 x MAX_NB_NODES_TO_EXCHANGE
-    // nodes of MAX_POINTS_PER_LEAF points + as many voxels (24 bytes per point: 1.5 MB per node; the
+    // nodes of MAX_POINTS_PER_LEAF packed points + as many voxels (16 bytes per point: 1 MB per node; the
     // voxel cells are the occupancy grid, no separate indices). Pinned memory can't be swapped out,
     // so it is limited to HOST_CACHE_MEMORY_FRACTION (25%)
     // of the physical memory, and to half of what is available at startup. The cache is a cache: a
     // smaller one only means more disk reads, never a failure (the pool holds exactly the cache and
     // the two exchange passes). Multiple of 256, at least 256 nodes
-    const double host_node_bytes = leaf * (point_bytes + voxel_bytes);
+    const double host_node_bytes = leaf * (packed_point_bytes + voxel_bytes);
     const double host_cache_budget = std::min(HOST_CACHE_MEMORY_FRACTION * HOST_TOTAL_MEMORY, 0.5 * HOST_AVAILABLE_MEMORY);
     const double host_cache_nodes = host_cache_budget / host_node_bytes - 2.0 * MAX_NB_NODES_TO_EXCHANGE;
     LRU_CPU_CACHE_SIZE = toU32(std::max<uint64_t>(256, roundDown(host_cache_nodes, 256)));

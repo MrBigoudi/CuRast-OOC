@@ -359,6 +359,73 @@ struct CVoxel {
 static_assert(sizeof(CVoxel) == 8, "CVoxel is meant to be 8 bytes");
 static_assert(OocSimLodSettings::GRID_SIZE_PER_DIMENSION <= 256, "CVoxel stores its cell on 8 bits per axis");
 
+/// A point once it left the device octree: what the device evicts (exchange buffers, retained copies),
+/// what the host keeps (host RAM windows, visibility RAM cache) and what the node files hold
+/// Its position is quantized on 10 bits per axis in the bounding box of its node and packed into one
+/// 32-bit integer (x | y << 10 | z << 20; bits 30-31 are reserved, 0): 8 bytes instead of 16
+/// (`CPoint'). Decoded to the centre of its cell (`decode'): the error is at most half a cell, i.e.
+/// node size / 2048 per axis, 8 times finer than the voxels of the same node (GRID_SIZE_PER_DIMENSION)
+/// Only final points are packed: a point is quantized once, with the box of the node that keeps it
+/// for good. The points of the device chunks are still moved down to the children when their node
+/// splits, so they stay `CPoint' (full precision) until their node is evicted
+/// (`kernel_prepare_store_part_1_filling_buffers'); a node keeps its box for its whole life, so the
+/// host and the device decode with the box the point was encoded with (`relationshipMap[id].aabb' on
+/// the device, `GpuVersion::aabbsMap[id]' on the host)
+struct CPackedPoint {
+	static constexpr uint32_t BITS_PER_AXIS = 10;
+	static constexpr uint32_t NB_CELLS = 1u << BITS_PER_AXIS;    // per axis
+	static constexpr uint32_t AXIS_MASK = NB_CELLS - 1u;
+
+	uint32_t position = 0;
+	/// Same encoding as `CPoint::color'
+	uint32_t color = 0;
+
+	__device__ __forceinline__ CPackedPoint(): position(0), color(0) {}
+
+	/// Cell of a coordinate along one axis: [0, NB_CELLS); outside the box (or a degenerate / NaN
+	/// box) it is clamped to the nearest cell
+	__device__ __forceinline__ static uint32_t quantizeAxis(float value, float min, float max){
+		const float extent = max - min;
+		float normalized = (value - min) / extent;
+		if(!(normalized > 0.0f)){ normalized = 0.0f; }     // also NaN (degenerate box)
+		const float scaled = normalized * float(NB_CELLS);
+		if(!(scaled < float(NB_CELLS))){ return AXIS_MASK; }
+		const uint32_t cell = uint32_t(scaled);
+		return cell < AXIS_MASK ? cell : AXIS_MASK;
+	}
+
+	/// Quantize `point' in the box of its node
+	__device__ __forceinline__ static CPackedPoint encode(const CAABB& node_aabb, const CPoint& point){
+		CPackedPoint packed;
+		packed.position = quantizeAxis(point.position.x, node_aabb.mins.x, node_aabb.maxs.x)
+			| (quantizeAxis(point.position.y, node_aabb.mins.y, node_aabb.maxs.y) << BITS_PER_AXIS)
+			| (quantizeAxis(point.position.z, node_aabb.mins.z, node_aabb.maxs.z) << (2u * BITS_PER_AXIS));
+		packed.color = point.color;
+		return packed;
+	}
+
+	__device__ __forceinline__ glm::uvec3 getCell() const {
+		return glm::uvec3(position & AXIS_MASK, (position >> BITS_PER_AXIS) & AXIS_MASK,
+			(position >> (2u * BITS_PER_AXIS)) & AXIS_MASK);
+	}
+
+	/// Centre of its cell in the box of its node (the box it was encoded with)
+	__device__ __forceinline__ glm::vec3 getPosition(const CAABB& node_aabb) const {
+		const glm::uvec3 cell = getCell();
+		const glm::vec3 cell_size = (node_aabb.maxs - node_aabb.mins) * (1.0f / float(NB_CELLS));
+		return node_aabb.mins + cell_size * (glm::vec3(cell.x, cell.y, cell.z) + glm::vec3(0.5f));
+	}
+
+	__device__ __forceinline__ CPoint decode(const CAABB& node_aabb) const {
+		CPoint point;
+		point.position = getPosition(node_aabb);
+		point.color = color;
+		return point;
+	}
+};
+static_assert(sizeof(CPackedPoint) == 8, "CPackedPoint is meant to be 8 bytes");
+static_assert(3 * CPackedPoint::BITS_PER_AXIS <= 32, "CPackedPoint packs its three cells into 32 bits");
+
 /// A chunk of points of a node (linked list)
 struct CPointChunk {
 	CPoint points[OocSimLodSettings::NB_POINTS_PER_CHUNK];
@@ -702,7 +769,8 @@ struct CGlobalVariables {
 	uint32_t* exchangedChildrenIds = nullptr;
 	uint32_t* exchangedPointsCounters = nullptr;
 	uint32_t* exchangedVoxelsCounters = nullptr;
-	CPoint** exchangedPoints = nullptr;
+	/// Points of the evicted nodes (device -> host), packed in the box of their node (`CPackedPoint')
+	CPackedPoint** exchangedPoints = nullptr;
 	/// Voxels of the evicted nodes (device -> host)
 	CVoxel** exchangedVoxels = nullptr;
 	/// Voxels of the loaded nodes (host -> device): only their cells are used, to rebuild the
@@ -790,7 +858,7 @@ struct CGlobalVariables {
 	uint32_t nbRetainedEvictedVoxels = 0;    // idem
 	uint32_t retainOverflowGeneration = 0;   // latest generation that did not fit entirely, 0 if none
 	CEvictedRetainEntry* retainedEvictedNodes = nullptr;
-	CPoint* retainedEvictedPoints = nullptr;
+	CPackedPoint* retainedEvictedPoints = nullptr;   // copies of `exchangedPoints' (packed)
 	CVoxel* retainedEvictedVoxels = nullptr;
 
 	/// Number of nodes covered by the published cut (`CFlagIsLargePublished' / `CFlagIsCutPublished'):

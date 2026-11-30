@@ -8,7 +8,8 @@
 ////////////////////////////// HELPER FUNCTIONS ///////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////
 
-/// `.points' (`CPoint', 16 bytes each) or `.voxels' (`CVoxel', 8 bytes each: cell + color; the cells
+/// `.points' (`CPackedPoint', 8 bytes each: position packed in the box of the node + color) or
+/// `.voxels' (`CVoxel', 8 bytes each: cell + color; the cells
 /// are also the occupancy grid of the node, there is no separate `.grid' file anymore)
 /// There is no `.node' file anymore either: the properties of a stored node live in RAM
 /// (`OctreeNodeSerializable::metadata')
@@ -20,7 +21,7 @@ std::string getChunkFilePath(const CIdAABB& aabb_index, bool is_voxel);
 //////////////////////////////// CHUNK HANDLER ////////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////
 
-/// Append-only file of points (`CPoint') or voxels (`CVoxel')
+/// Append-only file of points (`CPackedPoint') or voxels (`CVoxel')
 struct ChunkSerializable {
     template <typename TElement>
     static void serialize(

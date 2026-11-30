@@ -257,7 +257,7 @@ void GpuVersion::initBuffers(CuRast* editor, CUcontext* context) {
     hostStaging.exchangedChildrenIds = alloc<uint32_t>(hostStaging.maxNbNodesExchanged);
     hostStaging.exchangedPointsCounters = alloc<uint32_t>(hostStaging.maxNbNodesExchanged);
     hostStaging.exchangedVoxelsCounters = alloc<uint32_t>(hostStaging.maxNbNodesExchanged);
-    hostStaging.exchangedPoints = alloc<CPoint*>(hostStaging.maxNbNodesExchanged);
+    hostStaging.exchangedPoints = alloc<CPackedPoint*>(hostStaging.maxNbNodesExchanged);
     hostStaging.exchangedVoxels = alloc<CVoxel*>(hostStaging.maxNbNodesExchanged);
     hostStaging.exchangedLoadedVoxels = alloc<CVoxel*>(hostStaging.maxNbNodesExchanged);
     // Snapshot of the last eviction pass (a few KB), see `kernel_draw_evicted_nodes'
@@ -277,16 +277,16 @@ void GpuVersion::initBuffers(CuRast* editor, CUcontext* context) {
     hostStaging.nbRetainedEvictedVoxels = 0;
     hostStaging.retainOverflowGeneration = 0;
     hostStaging.retainedEvictedNodes = alloc<CEvictedRetainEntry>(hostStaging.maxNbRetainedEvictedNodes);
-    hostStaging.retainedEvictedPoints = alloc<CPoint>(hostStaging.maxNbRetainedEvictedPoints);
+    hostStaging.retainedEvictedPoints = alloc<CPackedPoint>(hostStaging.maxNbRetainedEvictedPoints);
     hostStaging.retainedEvictedVoxels = alloc<CVoxel>(hostStaging.maxNbRetainedEvictedVoxels);
     for(uint32_t i=0; i<hostStaging.maxNbNodesExchanged; i++){
         uint64_t real_size = 0;
 
         CUdeviceptr new_ptr = 0;
-        // MAX_POINTS_PER_LEAF points (whole chunks)
+        // MAX_POINTS_PER_LEAF points (whole chunks), packed (`CPackedPoint')
         const uint64_t nb_points_chunks = (OocSimLodSettings::MAX_POINTS_PER_LEAF + OocSimLodSettings::NB_POINTS_PER_CHUNK - 1)
             / OocSimLodSettings::NB_POINTS_PER_CHUNK;
-        real_size = OocSimLodSettings::NB_POINTS_PER_CHUNK * nb_points_chunks * sizeof(CPoint);
+        real_size = OocSimLodSettings::NB_POINTS_PER_CHUNK * nb_points_chunks * sizeof(CPackedPoint);
         totalAllocatedMemory += real_size;
         CURuntime::assertCudaSuccess(cuMemAlloc(&new_ptr, real_size));
         exchangedPointsPointers[i] = new_ptr;
@@ -1229,7 +1229,7 @@ void GpuVersion::storeNodes(uint32_t nb_nodes_to_store){
             cur_node->node.points_counter += nbs_points[i];
             srcs_device.push_back(exchangedPointsPointers[i]);
             dsts_host.push_back((CUdeviceptr)(cur_node->points + old_counter));
-            sizes.push_back(nbs_points[i] * sizeof(CPoint));
+            sizes.push_back(uint64_t(nbs_points[i]) * sizeof(CPackedPoint));   // packed by the device
         }
 
         // Prepare to load voxels (their cells are the occupancy grid of the node)
@@ -1663,6 +1663,19 @@ uint32_t visCopyStridedSubset(const TElement* src, uint32_t nb_elements, uint32_
     return nb_to_copy;
 }
 
+/// Points: the same subset as `visCopyStridedSubset', decoded with the box of their node (the host
+/// keeps them packed, the rendering buffers hold world positions)
+uint32_t visDecodeStridedSubset(const CPackedPoint* src, uint32_t nb_elements, uint32_t quota,
+    const CAABB& node_aabb, CPoint* dst
+){
+    const uint32_t nb_to_copy = std::min(quota, nb_elements);
+    for(uint32_t j = 0; j < nb_to_copy; j++){
+        const uint32_t i = (nb_to_copy == nb_elements) ? j : uint32_t((uint64_t(j) * nb_elements) / nb_to_copy);
+        dst[j] = src[i].decode(node_aabb);
+    }
+    return nb_to_copy;
+}
+
 /// First pass: copy the RAM part of a task (elements [nb_*_on_disk, nb_*_on_disk + nb_*_in_ram) of
 /// its host RAM node) at the start of its slots, WITHOUT modifying the node (it is append-only and
 /// may be read by the serialisation thread meanwhile)
@@ -1675,8 +1688,8 @@ void visCopyRamPart(GpuVersion::VisibilityTask& task, std::vector<CVoxel>& scrat
 
     // Absolute indexing: element i of the node is at `points[i]' (the RAM window starts at or before
     // `nb_points_on_disk', see `resolve_source')
-    task.points_written_ram = visCopyStridedSubset(src->points + task.nb_points_on_disk, task.nb_points_in_ram,
-        task.points_quota_ram, GpuVersion::visStagingPoints + task.points_offset
+    task.points_written_ram = visDecodeStridedSubset(src->points + task.nb_points_on_disk, task.nb_points_in_ram,
+        task.points_quota_ram, task.aabb, GpuVersion::visStagingPoints + task.points_offset
     );
     const CVoxel* ram_voxels = src->voxels + task.nb_voxels_on_disk;
     if(task.voxels_child_mask == 0){
@@ -1743,8 +1756,12 @@ void visCopyDiskPart(GpuVersion::VisibilityTask& task){
     // uniform random subset (stable from one update to the next while the node does not change)
     // Written right after the RAM part: the elements of a task stay contiguous
     if(wants_points){
+        // Packed in the cache (as in the file): decoded into the staging buffer
         const uint32_t nb = static_cast<uint32_t>(std::min<uint64_t>(points_quota_disk, entry.points.data.size()));
-        std::copy_n(entry.points.data.data(), nb, GpuVersion::visStagingPoints + task.points_offset + task.points_written_ram);
+        CPoint* dst = GpuVersion::visStagingPoints + task.points_offset + task.points_written_ram;
+        for(uint32_t i = 0; i < nb; i++){
+            dst[i] = entry.points.data[i].decode(task.aabb);
+        }
         task.points_written += nb;
     }
     if(wants_voxels){
@@ -1979,6 +1996,7 @@ void GpuVersion::visibilityUpdateSort(CuRast* editor, CUcontext* context){
         if(inserted){
             VisibilityTask task = {};
             task.id = id;
+            task.aabb = aabbsMap[id];   // set by `storeNodes' for every node with host data
             task.update_node = source.update_node;
             visibilityTasks.push_back(task);
         }
@@ -2201,7 +2219,7 @@ void GpuVersion::visibilityUpdateSort(CuRast* editor, CUcontext* context){
     // update; they may still grow while the workers fill them: the budget is checked again next time)
     {
         auto entry_bytes = [](const VisRamCacheEntry& entry){
-            return uint64_t(entry.points.data.capacity()) * sizeof(CPoint)
+            return uint64_t(entry.points.data.capacity()) * sizeof(CPackedPoint)
                 + uint64_t(entry.voxels.data.capacity()) * sizeof(CVoxel);
         };
         uint64_t total_bytes = 0;
@@ -3144,8 +3162,9 @@ void GpuVersion::takeRandomScreenShots(){
 
         for(auto& [id, node] : GpuVersion::updateNodes){
             // Only the RAM window of the node (its first points are on disk only)
+            const CAABB node_aabb = GpuVersion::aabbsMap[id];
             for(uint32_t i = node->points_valid_from; i < node->node.points_counter; i++){
-                const CPoint& point = node->points[i];
+                const CPoint point = node->points[i].decode(node_aabb);
                 mainAABB.mins.x = min(mainAABB.mins.x, point.position.x);
                 mainAABB.mins.y = min(mainAABB.mins.y, point.position.y);
                 mainAABB.mins.z = min(mainAABB.mins.z, point.position.z);

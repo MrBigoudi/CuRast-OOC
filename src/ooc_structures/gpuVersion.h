@@ -311,7 +311,7 @@ struct GpuVersion {
         uint32_t keep = 0;               // length of the prefix kept
     };
     struct VisRamCacheEntry {
-        VisRamCachedFile<CPoint> points = {};
+        VisRamCachedFile<CPackedPoint> points = {};   // packed, as in the files
         VisRamCachedFile<CVoxel> voxels = {};
         uint64_t last_used = 0;   // visibility update that used it last (`visRamCacheGeneration')
     };
@@ -346,6 +346,9 @@ struct GpuVersion {
     /// first, at `*_offset' (first pass of the workers), the disk part right after it (second pass)
     struct VisibilityTask {
         CIdAABB id = CINVALID_ID;
+        /// Box of the node (`aabbsMap'): its points are packed in it (`CPackedPoint'), the workers
+        /// decode them into the staging buffers
+        CAABB aabb = CAABB();
         uint32_t nb_points_on_disk = 0;
         uint32_t nb_points_in_ram = 0;
         uint32_t nb_points_total = 0;       // nb_points_on_disk + nb_points_in_ram (shares the budget)
@@ -705,7 +708,9 @@ struct PinnedMemoryAllocator {
 
 struct HostStorageNode {
 	COctreeNode node = {};
-	CPoint* points = nullptr;
+	/// Points: packed in the box of the node (`CPackedPoint', `GpuVersion::aabbsMap[id]'), as the
+	/// device evicts them and as the `.points' file holds them
+	CPackedPoint* points = nullptr;
 	/// Voxels: their cells are also the occupancy grid of the node (no separate indices)
 	CVoxel* voxels = nullptr;
 
@@ -726,10 +731,10 @@ struct HostStorageNode {
     uint32_t readable_points = 0;
     uint32_t readable_voxels = 0;
 
-    static inline PinnedMemoryAllocator<CPoint> points_allocator_update = {};
+    static inline PinnedMemoryAllocator<CPackedPoint> points_allocator_update = {};
     static inline PinnedMemoryAllocator<CVoxel> voxels_allocator_update = {};
 
-    static inline PinnedMemoryAllocator<CPoint> points_allocator_visibility = {};
+    static inline PinnedMemoryAllocator<CPackedPoint> points_allocator_visibility = {};
     static inline PinnedMemoryAllocator<CVoxel> voxels_allocator_visibility = {};
 
     HostStorageNodeOwner owner;

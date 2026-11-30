@@ -57,9 +57,9 @@ void ChunkSerializable::deserialize(
     file.close();
 }
 
-template void ChunkSerializable::serialize<CPoint>(const std::string&, const CPoint*, uint32_t, uint32_t);
+template void ChunkSerializable::serialize<CPackedPoint>(const std::string&, const CPackedPoint*, uint32_t, uint32_t);
 template void ChunkSerializable::serialize<CVoxel>(const std::string&, const CVoxel*, uint32_t, uint32_t);
-template void ChunkSerializable::deserialize<CPoint>(const std::string&, CPoint*, uint32_t, const std::string&);
+template void ChunkSerializable::deserialize<CPackedPoint>(const std::string&, CPackedPoint*, uint32_t, const std::string&);
 template void ChunkSerializable::deserialize<CVoxel>(const std::string&, CVoxel*, uint32_t, const std::string&);
 
 
@@ -83,7 +83,8 @@ void OctreeNodeSerializable::serialize(
 ){
     const CIdAABB id = node->node.aabb_index;
 
-    // Store points (only the new ones: the file is append-only; no file is opened for nothing)
+    // Store points (only the new ones: the file is append-only; no file is opened for nothing),
+    // packed as the device evicted them (`CPackedPoint')
     {
         uint32_t nb_old_points = node->node.points_last_stored;
         uint32_t nb_new_points = node->node.points_counter - nb_old_points;
