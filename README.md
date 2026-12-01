@@ -78,11 +78,11 @@ make -C build
 For legacy hardware:
 
 ```
-cmake -DCMAKE_BUILD_TYPE=Release -B build-legacy \
+cmake -DCMAKE_BUILD_TYPE=Release -B build \
 	-DCURAST_LEGACY_GPU=ON \
 	-DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc \
 	-DCMAKE_CUDA_HOST_COMPILER=g++-14
-make -C build-legacy
+make -C build
 ```
 
 ### Older GPUs (Pascal, e.g. GTX 10xx)
