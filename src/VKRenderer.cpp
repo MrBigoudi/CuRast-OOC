@@ -1243,6 +1243,19 @@ void VKRenderer::loop(
 		ImGui_ImplVulkan_NewFrame();
 		ImGui_ImplGlfw_NewFrame();
 
+		{ // Draw ImGui over the whole swapchain image, like the CUDA view (blitted to the full swapchain).
+		  // ImGui otherwise draws DisplaySize * DisplayFramebufferScale pixels from the top-left corner,
+		  // which only covers the window when the swapchain has exactly the framebuffer size GLFW reports.
+		  // When it does not (some compositors/drivers, scaled displays), the UI was drawn smaller than
+		  // the window while the mouse stays in window coordinates, so widgets reacted off to the right.
+			ImGuiIO& io = ImGui::GetIO();
+			if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f) {
+				io.DisplayFramebufferScale = ImVec2(
+					float(swapchainExtent.width)  / io.DisplaySize.x,
+					float(swapchainExtent.height) / io.DisplaySize.y);
+			}
+		}
+
 		// Update & render
 		camera->update();
 		update();
