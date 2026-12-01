@@ -75,6 +75,41 @@ make -C build
 ./build/CuRast
 ```
 
+For legacy hardware:
+
+```
+cmake -DCMAKE_BUILD_TYPE=Release -B build-legacy \
+	-DCURAST_LEGACY_GPU=ON \
+	-DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc \
+	-DCMAKE_CUDA_HOST_COMPILER=g++-14
+make -C build-legacy
+```
+
+### Older GPUs (Pascal, e.g. GTX 10xx)
+
+CUDA 13 cannot compile for GPUs older than Turing (Maxwell, Pascal, Volta), so these GPUs need
+a CUDA 12.x toolkit (12.8 or newer, 12.9 recommended) and the `CURAST_LEGACY_GPU` option:
+
+```
+cmake -DCMAKE_BUILD_TYPE=Release -B build-legacy \
+      -DCURAST_LEGACY_GPU=ON \
+      -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc \
+      -DCMAKE_CUDA_HOST_COMPILER=g++-14
+make -C build-legacy
+./build-legacy/CuRast
+```
+
+* `CURAST_LEGACY_GPU=ON` turns off the LibTorch neural hole filling (`CURAST_ENABLE_NEURAL`, LibTorch is
+  not needed), accepts CUDA 12.x and compiles the nvcc-built .cu files for `sm_61`
+  (override with `-DCURAST_CUDA_ARCHITECTURES=...`). `IS_USING_NN` in settings.toml is ignored.
+* CUDA 12.x supports GCC up to 14 as nvcc's host compiler: keep GCC 15 for C++ and give nvcc
+  an older GCC with `CMAKE_CUDA_HOST_COMPILER`.
+* The driver only needs to support the toolkit's CUDA version (any driver reporting CUDA 12.9 or newer).
+* Optional Vulkan extensions (`VK_NVX_image_view_handle`, `VK_KHR_unified_image_layouts`) and features are
+  enabled only when the GPU supports them, in every build. Without `VK_NVX_image_view_handle`, the Vulkan
+  mesh rasterizers are disabled.
+* `-DCURAST_ENABLE_NEURAL=OFF` alone builds without LibTorch on newer GPUs.
+
 Main challenge: We're using the windows API for [memory mapping](./src/MappedFile.h) (easily read from files) and [unbuffered IO](./src/unsuck_platform_specific.cpp#L242) (efficiently read from files). mmap on linux should be straightforward, but what about fast sequential SSD reads without buffering overhead? io_uring?
 
 ## Getting Started

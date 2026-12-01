@@ -186,6 +186,11 @@ struct VKRenderer {
 	inline static VkQueue                  graphicsQueue = VK_NULL_HANDLE;
 	inline static uint32_t                 graphicsQueueFamily = 0;
 
+	// Optional device extensions, enabled only when the GPU/driver supports them
+	// (older GPUs such as Pascal may lack them)
+	inline static bool supportsImageViewHandleNVX  = false; // needed by the Vulkan mesh rasterizers
+	inline static bool supportsUnifiedImageLayouts = false;
+
 	// ---- Swapchain ----
 	inline static VkSwapchainKHR              swapchain = VK_NULL_HANDLE;
 	inline static VkFormat                    swapchainFormat;

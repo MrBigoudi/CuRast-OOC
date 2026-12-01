@@ -103,6 +103,12 @@ void OocSimLodSettings::init_miscellaneous(){
     MEASURE_TIMINGS = init_field<bool>("MEASURE_TIMINGS", false);
     DERIVE_AUTOMATIC_PROPERTIES = init_field<bool>("DERIVE_AUTOMATIC_PROPERTIES", false);
     IS_USING_NN = init_field<bool>("IS_USING_NN", false);
+#if !CURAST_WITH_NEURAL
+    if(IS_USING_NN){
+        println("WARNING: IS_USING_NN is ignored: CuRast was built without the neural network (CURAST_ENABLE_NEURAL=OFF)");
+        IS_USING_NN = false;
+    }
+#endif
 }
 
 void OocSimLodSettings::init_ui_params(){

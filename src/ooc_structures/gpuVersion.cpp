@@ -860,7 +860,7 @@ void GpuVersion::octreeUpdateSimLODLoad(CuRast* editor, CUcontext* context){
     }
 
     uint64_t nb_copies = sizes.size();
-    CURuntime::assertCudaSuccess(cuMemcpyBatchAsync(
+    CURuntime::assertCudaSuccess(cuCompatMemcpyBatchAsync(
         dsts_device.data(), srcs_host.data(), sizes.data(), nb_copies,
         batchLoadingAttributes.data(),
         batchLoadingAttributesIndices.data(),
@@ -1136,7 +1136,7 @@ void GpuVersion::storeNodes(uint32_t nb_nodes_to_store){
 
             // Wait for the node properties
             uint64_t nb_copies = sizes.size();
-            CURuntime::assertCudaSuccess(cuMemcpyBatchAsync(
+            CURuntime::assertCudaSuccess(cuCompatMemcpyBatchAsync(
                 dsts_host.data(), srcs_device.data(), sizes.data(), nb_copies,
                 batchStoringAttributes.data(),
                 batchStoringAttributesIndices.data(),
@@ -1261,7 +1261,7 @@ void GpuVersion::storeNodes(uint32_t nb_nodes_to_store){
     // Load the remaining data
     uint64_t nb_copies = sizes.size();
     if(nb_copies > 0){
-        CURuntime::assertCudaSuccess(cuMemcpyBatchAsync(
+        CURuntime::assertCudaSuccess(cuCompatMemcpyBatchAsync(
             dsts_host.data(), srcs_device.data(), sizes.data(), nb_copies,
             batchStoringAttributes.data(),
             batchStoringAttributesIndices.data(),
@@ -1917,7 +1917,7 @@ void GpuVersion::visibilityUpdateSort(CuRast* editor, CUcontext* context){
 
     // Nothing visible: no copy, but the rest still runs (empty tasks, eviction hand-over below)
     if(!sizes.empty()){
-        CURuntime::assertCudaSuccess(cuMemcpyBatchAsync(
+        CURuntime::assertCudaSuccess(cuCompatMemcpyBatchAsync(
             dsts_host.data(), srcs_device.data(), sizes.data(), sizes.size(),
             batchStoringAttributes.data(),
             batchStoringAttributesIndices.data(),
@@ -2442,7 +2442,7 @@ void GpuVersion::visibilityUpdate(CuRast* editor, CUcontext* context){
     // }
 
     // Send the data to the device
-    CURuntime::assertCudaSuccess(cuMemcpyBatchAsync(
+    CURuntime::assertCudaSuccess(cuCompatMemcpyBatchAsync(
         dsts_device.data(), srcs_host.data(), sizes.data(), sizes.size(),
         batchLoadingAttributes.data(),
         batchLoadingAttributesIndices.data(),

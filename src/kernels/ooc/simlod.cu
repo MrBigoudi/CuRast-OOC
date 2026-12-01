@@ -1,4 +1,5 @@
 #include "utils.cuh"
+#include "../warp_compat.cuh"
 
 
 
@@ -392,7 +393,7 @@ void updateLeafCounter(
             // Merge atomicAdds within warps to reduce contention
             uint64_t leafptr = uint64_t(leaf);
 			auto warp = cg::coalesced_threads();
-			auto group = cg::labeled_partition(warp, leafptr);
+			auto group = warp_compat::labeled_partition(warp, leafptr);
 
 			if(group.thread_rank() == 0){
 				uint32_t old_counter = __nv_atomic_fetch_add(&leaf->points_counter, group.num_threads(), __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
@@ -721,7 +722,7 @@ void sampleVoxel(const CPoint& point){
                 // Avoid uncoalsced atomic
                 uint64_t nodeptr = uint64_t(cur_node);
                 auto warp = cg::coalesced_threads();
-                auto group = cg::labeled_partition(warp, nodeptr);
+                auto group = warp_compat::labeled_partition(warp, nodeptr);
 
                 uint32_t backlog_base = 0;
                 if(group.thread_rank() == 0){
@@ -993,7 +994,7 @@ void insertPoint(const CPoint& point, COctreeNode* cur_node){
     // Group threads writing to the same node
     uint64_t nodeptr = uint64_t(cur_node);
     auto warp = cg::coalesced_threads();
-    auto group = cg::labeled_partition(warp, nodeptr);
+    auto group = warp_compat::labeled_partition(warp, nodeptr);
 
     uint32_t base_index = 0;
     if(group.thread_rank() == 0){
@@ -1038,7 +1039,7 @@ void insertVoxel(const CVoxel& voxel, COctreeNode* cur_node){
     // Group threads writing to the same node
     uint64_t nodeptr = uint64_t(cur_node);
     auto warp = cg::coalesced_threads();
-    auto group = cg::labeled_partition(warp, nodeptr);
+    auto group = warp_compat::labeled_partition(warp, nodeptr);
 
     uint32_t base_index = 0;
     if(group.thread_rank() == 0){

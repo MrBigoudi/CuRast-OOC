@@ -8,7 +8,9 @@
 #include "TextureManager.h"
 
 #include "ooc_structures/gpuVersion.h"
+#if CURAST_WITH_NEURAL
 #include "ooc_structures/neural.h"
+#endif
 
 using namespace std;
 
@@ -821,9 +823,11 @@ void CuRast::draw(Scene* scene, vector<View> views){
 
 
 		GpuVersion::renderOctree(target);
+		#if CURAST_WITH_NEURAL
 		if(OocSimLodSettings::IS_USING_NN && CuRastSettings::useNN){
 			NeuralNet::infer(target);
 		}
+		#endif
 
 
 		dvlist.push_back({"Total allocated size:    ", GpuVersion::formatMemSize(GpuVersion::totalAllocatedMemory)});

@@ -39,7 +39,9 @@
 #include "ooc_structures/loader.h"
 #include "ooc_structures/settings.h"
 #include "ooc_structures/gpuVersion.h"
+#if CURAST_WITH_NEURAL
 #include "ooc_structures/neural.h"
+#endif
 
 
 CUcontext context;
@@ -48,9 +50,8 @@ CUcontext context;
 void initCuda() {
 	cuInit(0);
 	
-	CUctxCreateParams creation_params = {};
 	cuDeviceGet(&CURuntime::device, 0);
-	cuCtxCreate(&context, &creation_params, 0, CURuntime::device);
+	cuCompatCtxCreate(&context, 0, CURuntime::device);
 }
 
 

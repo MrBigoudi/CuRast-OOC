@@ -35,7 +35,14 @@ function(ADD_GLM TARGET_NAME)
 endfunction()
 
 function(ADD_CUDA TARGET_NAME)
-	find_package(CUDAToolkit 13.1 REQUIRED)
+	find_package(CUDAToolkit ${CURAST_CUDA_MIN_VERSION} REQUIRED)
+	if (CURAST_LEGACY_GPU AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.0)
+		message(FATAL_ERROR
+			"CURAST_LEGACY_GPU needs a CUDA 12.x toolkit (12.8 or newer), but CUDA ${CUDAToolkit_VERSION} was found "
+			"(${CUDAToolkit_NVCC_EXECUTABLE}). CUDA 13 cannot compile for GPUs older than Turing. "
+			"Point CMake to a CUDA 12 install, e.g. -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc "
+			"(use a fresh build directory).")
+	endif()
 	find_library(CUDA_DEVRTLIB NAMES cudadevrt libcudadevrt PATHS "${CUDAToolkit_LIBRARY_DIR}")
 
 	MESSAGE(STATUS "CUDAToolkit_INCLUDE_DIRS:     " ${CUDAToolkit_INCLUDE_DIRS})

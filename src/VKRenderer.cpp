@@ -593,11 +593,10 @@ void VKRenderer::createLogicalDevice() {
 	queueCI.queueCount       = 1;
 	queueCI.pQueuePriorities = &queuePriority;
 
+	// Required device extensions
 	std::vector<const char*> deviceExtensions = {
 		VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-		VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME,
 		VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
-		VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME,
 #ifdef _WIN32
 		VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
 		VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
@@ -608,6 +607,42 @@ void VKRenderer::createLogicalDevice() {
 		VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
 		VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
 	};
+
+	uint32_t availableExtensionCount = 0;
+	vkEnumerateDeviceExtensionProperties(physDevice, nullptr, &availableExtensionCount, nullptr);
+	std::vector<VkExtensionProperties> availableExtensions(availableExtensionCount);
+	vkEnumerateDeviceExtensionProperties(physDevice, nullptr, &availableExtensionCount, availableExtensions.data());
+
+	auto isExtensionAvailable = [&](const char* name){
+		for (auto& ext : availableExtensions) {
+			if (strcmp(ext.extensionName, name) == 0) return true;
+		}
+		return false;
+	};
+
+	bool missingRequiredExtension = false;
+	for (const char* name : deviceExtensions) {
+		if (!isExtensionAvailable(name)) {
+			println("ERROR: required Vulkan device extension {} is not supported by this GPU/driver", name);
+			missingRequiredExtension = true;
+		}
+	}
+	if (missingRequiredExtension) exit(1);
+
+	// Optional device extensions
+	supportsImageViewHandleNVX = isExtensionAvailable(VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME);
+	if (supportsImageViewHandleNVX) {
+		deviceExtensions.push_back(VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME);
+	} else {
+		println("WARN: {} not supported: Vulkan mesh rasterizers disabled", VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME);
+	}
+
+	supportsUnifiedImageLayouts = isExtensionAvailable(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
+	if (supportsUnifiedImageLayouts) {
+		deviceExtensions.push_back(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
+	} else {
+		println("WARN: {} not supported", VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
+	}
 
 	VkPhysicalDeviceVulkan11Features vulkan11Features = {};
 	vulkan11Features.sType                = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -635,9 +670,14 @@ void VKRenderer::createLogicalDevice() {
 	shaderObjectFeature.sType        = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT;
 	shaderObjectFeature.shaderObject = VK_TRUE;
 
+	// VkPhysicalDeviceVulkan14Features may only be chained on Vulkan 1.4 devices
+	VkPhysicalDeviceProperties deviceProperties;
+	vkGetPhysicalDeviceProperties(physDevice, &deviceProperties);
+	bool isVulkan14Device = deviceProperties.apiVersion >= VK_API_VERSION_1_4;
+
 	vulkan11Features.pNext    = &vulkan12Features;
 	vulkan12Features.pNext    = &vulkan13Features;
-	vulkan13Features.pNext    = &vulkan14Features;
+	vulkan13Features.pNext    = isVulkan14Device ? (void*)&vulkan14Features : (void*)&shaderObjectFeature;
 	vulkan14Features.pNext    = &shaderObjectFeature;
 
 	VkPhysicalDeviceFeatures2 features2 = {};
@@ -648,6 +688,62 @@ void VKRenderer::createLogicalDevice() {
 	features2.features.shaderInt16          = VK_TRUE;
 	features2.features.sparseBinding        = VK_TRUE;
 
+	{ // Only request features the device supports (vkCreateDevice fails otherwise)
+		VkPhysicalDeviceShaderObjectFeaturesEXT supportedShaderObject = {};
+		supportedShaderObject.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT;
+
+		VkPhysicalDeviceVulkan14Features supported14 = {};
+		supported14.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES;
+		supported14.pNext = &supportedShaderObject;
+
+		VkPhysicalDeviceVulkan13Features supported13 = {};
+		supported13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+		supported13.pNext = isVulkan14Device ? (void*)&supported14 : (void*)&supportedShaderObject;
+
+		VkPhysicalDeviceVulkan12Features supported12 = {};
+		supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+		supported12.pNext = &supported13;
+
+		VkPhysicalDeviceVulkan11Features supported11 = {};
+		supported11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+		supported11.pNext = &supported12;
+
+		VkPhysicalDeviceFeatures2 supported = {};
+		supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		supported.pNext = &supported11;
+		vkGetPhysicalDeviceFeatures2(physDevice, &supported);
+
+		auto request = [](VkBool32& requested, VkBool32 isSupported, const char* name){
+			if (requested && !isSupported) {
+				println("WARN: Vulkan feature {} not supported by this GPU/driver, not enabled", name);
+				requested = VK_FALSE;
+			}
+		};
+
+		request(features2.features.multiDrawIndirect,  supported.features.multiDrawIndirect,  "multiDrawIndirect");
+		request(features2.features.shaderInt64,        supported.features.shaderInt64,        "shaderInt64");
+		request(features2.features.shaderInt16,        supported.features.shaderInt16,        "shaderInt16");
+		request(features2.features.sparseBinding,      supported.features.sparseBinding,      "sparseBinding");
+
+		request(vulkan11Features.shaderDrawParameters,  supported11.shaderDrawParameters,  "shaderDrawParameters");
+		request(vulkan11Features.storagePushConstant16, supported11.storagePushConstant16, "storagePushConstant16");
+
+		request(vulkan12Features.bufferDeviceAddress,                        supported12.bufferDeviceAddress,                        "bufferDeviceAddress");
+		request(vulkan12Features.runtimeDescriptorArray,                     supported12.runtimeDescriptorArray,                     "runtimeDescriptorArray");
+		request(vulkan12Features.shaderSampledImageArrayNonUniformIndexing,  supported12.shaderSampledImageArrayNonUniformIndexing,  "shaderSampledImageArrayNonUniformIndexing");
+		request(vulkan12Features.descriptorBindingVariableDescriptorCount,   supported12.descriptorBindingVariableDescriptorCount,   "descriptorBindingVariableDescriptorCount");
+		request(vulkan12Features.descriptorBindingPartiallyBound,            supported12.descriptorBindingPartiallyBound,            "descriptorBindingPartiallyBound");
+
+		request(vulkan13Features.dynamicRendering, supported13.dynamicRendering, "dynamicRendering");
+		request(vulkan13Features.synchronization2, supported13.synchronization2, "synchronization2");
+
+		if (isVulkan14Device) {
+			request(vulkan14Features.hostImageCopy, supported14.hostImageCopy, "hostImageCopy");
+		}
+
+		request(shaderObjectFeature.shaderObject, supportedShaderObject.shaderObject, "shaderObject");
+	}
+
 	VkDeviceCreateInfo deviceCI = {};
 	deviceCI.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	deviceCI.pNext                   = &features2;
@@ -656,7 +752,11 @@ void VKRenderer::createLogicalDevice() {
 	deviceCI.enabledExtensionCount   = (uint32_t)deviceExtensions.size();
 	deviceCI.ppEnabledExtensionNames = deviceExtensions.data();
 
-	vkCreateDevice(physDevice, &deviceCI, nullptr, &device);
+	VkResult result = vkCreateDevice(physDevice, &deviceCI, nullptr, &device);
+	if (result != VK_SUCCESS) {
+		println("ERROR: vkCreateDevice failed with VkResult {}", int(result));
+		exit(1);
+	}
 
 	// Load extension function pointers now that we have a device
 	loadVkExt(instance, device);

@@ -23,6 +23,7 @@ namespace std {
 #include "./HostDeviceInterface.h"
 #include "../BitEdit.h"
 #include "./rasterization_helpers.cuh"
+#include "./warp_compat.cuh"
 // #include "../jpeg/JptInterface.cuh"
 
 using glm::ivec2;
@@ -896,7 +897,7 @@ void kernel_resolve_visbuffer_to_colorbuffer2D(
 					// auto block = cg::this_thread_block();
 					// auto warp = cg::tiled_partition<32>(block);
 					auto warp = cg::coalesced_threads(); 
-					uint32_t mask = warp.match_any(key);
+					uint32_t mask = warp_compat::match_any(warp, key);
 
 					// find the lowest lane between threads with the same key
 					int winningLane = __ffs(mask) - 1;

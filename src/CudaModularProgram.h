@@ -104,10 +104,16 @@ struct CudaModule{
 			cuda_path.append("/x86_64-linux");
 		#endif
 
+		// CUDA 13 moved the CCCL headers (cuda/std, cub, thrust) to include/cccl,
+		// CUDA 12 still has them directly in include/
+		string cccl_root = fs::exists(std::format("{}/include/cccl", cuda_path))
+			? std::format("{}/include/cccl", cuda_path)
+			: std::format("{}/include", cuda_path);
+
 		string optInclude = std::format("-I {}", dir).c_str();
 		string cuda_include = std::format("-I {}/include", cuda_path);
-		string cudastd_include = std::format("-I {}/include/cccl/cuda/std", cuda_path);
-		string cccl_include = std::format("-I {}/include/cccl", cuda_path);
+		string cudastd_include = std::format("-I {}/cuda/std", cccl_root);
+		string cccl_include = std::format("-I {}", cccl_root);
 		
 		println("cuda_path: {}", cuda_path);
 		println("cudastd_include: {}", cudastd_include);
@@ -123,6 +129,28 @@ struct CudaModule{
 
 		string arch = format("--gpu-architecture=compute_{}{}", major, minor);
 		//string arch = "--gpu-architecture=compute_86";
+
+		{ // Fail with a clear message if this NVRTC cannot target the GPU
+			int numArchs = 0;
+			nvrtcGetNumSupportedArchs(&numArchs);
+			vector<int> supportedArchs(numArchs);
+			nvrtcGetSupportedArchs(supportedArchs.data());
+
+			int deviceArch = major * 10 + minor;
+			bool supported = std::find(supportedArchs.begin(), supportedArchs.end(), deviceArch) != supportedArchs.end();
+
+			if(!supported){
+				int nvrtcMajor = 0;
+				int nvrtcMinor = 0;
+				nvrtcVersion(&nvrtcMajor, &nvrtcMinor);
+
+				println("ERROR: NVRTC {}.{} cannot compile for this GPU (compute capability {}.{}).", nvrtcMajor, nvrtcMinor, major, minor);
+				println("       Lowest architecture supported by this NVRTC: compute_{}.", numArchs > 0 ? supportedArchs[0] : 0);
+				println("       CUDA 13 dropped Maxwell, Pascal and Volta GPUs: build with a CUDA 12.x toolkit");
+				println("       and -DCURAST_LEGACY_GPU=ON (see README.md).");
+				exit(123);
+			}
+		}
 
 		nvrtcProgram prog;
 		string source = readFile(path);

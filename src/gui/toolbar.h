@@ -145,6 +145,7 @@ void CuRast::makeToolbar(){
 				ImGui::Checkbox("Bounding boxes", &CuRastSettings::showBoundingBoxes);
 				ImGui::SameLine();
 				ImGui::Checkbox("Use voxel debug color", &CuRastSettings::voxelsDebugColor);
+				#if CURAST_WITH_NEURAL
 				if(OocSimLodSettings::IS_USING_NN){
 					// --- Neural hole filling: on/off + model picker (one model in memory at a time) ---
 					ImGui::SameLine();
@@ -197,6 +198,7 @@ void CuRast::makeToolbar(){
 					// Lower pyramid levels are rendered only when the active model reads them
 					NeuralNet::sync_rendering_settings();
 				}
+				#endif
 
 				// ImGui::Checkbox("Auto-free GPU memory", &CuRastSettings::autoFreeOldOctreeMemoryOnGPU);
 				// ImGui::SameLine();
@@ -310,6 +312,9 @@ void CuRast::makeToolbar(){
 				#ifdef USE_VULKAN_SHARED_MEMORY
 					ImGui::Text("Rasterizer Vulkan: ");
 
+					// The Vulkan mesh shaders sample textures through VK_NVX_image_view_handle
+					ImGui::BeginDisabled(!VKRenderer::supportsImageViewHandleNVX);
+
 					ImGui::SameLine();
 					ImGui::RadioButton("Indexed Draw##rasterizer", &mode, RASTERIZER_VULKAN_INDEXED_DRAW); 
 					// if(ImGui::IsItemHovered())ImGui::SetTooltip("Vulkan Forward Indexed Draw");
@@ -321,6 +326,8 @@ void CuRast::makeToolbar(){
 					ImGui::SameLine();
 					ImGui::RadioButton("Visbuffer##rasterizer", &mode, RASTERIZER_VULKAN_INDEXPULLING_VISBUFFER); 
 					// if(ImGui::IsItemHovered())ImGui::SetTooltip("Vulkan VisibilityBuffer IndexPulling");
+
+					ImGui::EndDisabled();
 				#else 
 					ImGui::BeginDisabled(true);
 					ImGui::Text("Rasterizer Vulkan: Disabled. Compile with USE_VULKAN_SHARED_MEMORY");

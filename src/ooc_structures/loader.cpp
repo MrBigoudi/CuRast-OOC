@@ -399,7 +399,7 @@ bool LoaderGpuVersion::sendToDevice(){
     }
 
     if(has_send_new_points){
-        CURuntime::assertCudaSuccess(cuMemcpyBatchAsync(
+        CURuntime::assertCudaSuccess(cuCompatMemcpyBatchAsync(
             dsts_device.data(), srcs_host.data(), sizes.data(), 
 			sizes.size(),
             loadingAttributes.data(),
@@ -407,7 +407,7 @@ bool LoaderGpuVersion::sendToDevice(){
             loadingAttributes.size(),
             stream
         ));
-		CURuntime::assertCudaSuccess(cuMemcpyBatchAsync(
+		CURuntime::assertCudaSuccess(cuCompatMemcpyBatchAsync(
             mask_dsts_device.data(), mask_srcs_host.data(), mask_sizes.data(), 
 			mask_sizes.size(),
             loadingAttributes.data(),

@@ -1,4 +1,8 @@
 build/
+build-legacy/
+assets/
+
+
 libs/openvr/samples
 libs/openvr_newer
 tools/sort_points/bin/
