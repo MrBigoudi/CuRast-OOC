@@ -1,5 +1,9 @@
 #include "loader.h"
 
+#include <functional>
+#include <limits>
+#include <random>
+
 #if defined(__linux__) || defined(__unix__)
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -124,6 +128,9 @@ void LoaderGpuVersion::init(){
     CURuntime::assertCudaSuccess(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
     CURuntime::assertCudaSuccess(cuEventCreate(&eventLoadComplete, CU_EVENT_DISABLE_TIMING));
     initPreview();
+    initOverview();
+    autoFocusOnDrop = OocSimLodSettings::AUTO_FOCUS_ON_DROP;
+    overviewFillOrder = OocSimLodSettings::OVERVIEW_FILL_ORDER;
 
 	batchesQueue = std::deque<std::shared_ptr<PointBatch>>(OocSimLodSettings::BATCHES_LIST_SIZE, nullptr);
     batchesQueueMutexes = std::deque<std::mutex>(OocSimLodSettings::BATCHES_LIST_SIZE);
@@ -149,6 +156,7 @@ void LoaderGpuVersion::destroy(){
     // The loading workers first (they use the queues)
     stopLoading();
     destroyPreview();
+    destroyOverview();
 
     // The uploads and the readback in flight use the batches and the pinned status buffer
     CURuntime::assertCudaSuccess(cuStreamSynchronize(stream));
@@ -657,7 +665,8 @@ void LoaderGpuVersion::updatePreview(){
                     candidates.push_back({priority, batch});
                 }
             };
-            add(loadedOverviewBatches);
+            // The overview batches are drawn by the progressive overview until they are inserted
+            if(!overviewDevicePoints){ add(loadedOverviewBatches); }
             add(loadedBatches);
             if(OocSimLodSettings::PREVIEW_PROGRESSIVE){
                 for(const LoaderPartialPreview& entry : partialPreviews){
@@ -736,6 +745,229 @@ void LoaderGpuVersion::previewRecordDrawn(){
     CURuntime::assertCudaSuccess(cuEventRecord(previewDrawnEvent, 0));
 }
 
+
+
+
+/////////////////////////////////////////////////////////////////
+///////////////////// PROGRESSIVE OVERVIEW //////////////////////
+/////////////////////////////////////////////////////////////////
+
+void LoaderGpuVersion::initOverview(){
+    overviewCapacity = OocSimLodSettings::OVERVIEW_BUFFER_MAX_POINTS;
+    if(overviewCapacity == 0){ return; }
+
+    CUdeviceptr device_points = 0;
+    CURuntime::assertCudaSuccess(cuMemAlloc(&device_points, overviewCapacity * sizeof(CPoint)));
+    void* pinned_points = nullptr;
+    CURuntime::assertCudaSuccess(cuMemAllocHost(&pinned_points, overviewCapacity * sizeof(CPoint)));
+    CURuntime::assertCudaSuccess(cuStreamCreate(&overviewStream, CU_STREAM_NON_BLOCKING));
+    CURuntime::assertCudaSuccess(cuEventCreate(&overviewUploadEvent, CU_EVENT_DISABLE_TIMING));
+    CURuntime::assertCudaSuccess(cuEventCreate(&overviewDrawnEvent, CU_EVENT_DISABLE_TIMING));
+
+    std::lock_guard<std::mutex> lock(overviewMtx);
+    overviewDevicePoints = reinterpret_cast<CPoint*>(device_points);
+    overviewPinnedPoints = reinterpret_cast<CPoint*>(pinned_points);
+    overviewWritten = 0;
+    overviewDrops.clear();
+    overviewUploaded = 0;
+    overviewUploadEnd = 0;
+    isOverviewUploadInFlight = false;
+    overviewDrawBegin = 0;
+}
+
+void LoaderGpuVersion::destroyOverview(){
+    if(!overviewDevicePoints){ return; }
+    CURuntime::assertCudaSuccess(cuStreamSynchronize(overviewStream));
+    CPoint* pinned_points = nullptr;
+    {
+        // A drop thread may still be reading files: it finds no buffer from now on
+        std::lock_guard<std::mutex> lock(overviewMtx);
+        pinned_points = overviewPinnedPoints;
+        overviewPinnedPoints = nullptr;
+        overviewDrops.clear();
+        overviewWritten = 0;
+    }
+    CURuntime::assertCudaSuccess(cuEventDestroy(overviewUploadEvent));
+    CURuntime::assertCudaSuccess(cuEventDestroy(overviewDrawnEvent));
+    CURuntime::assertCudaSuccess(cuStreamDestroy(overviewStream));
+    CURuntime::assertCudaSuccess(cuMemFreeHost(pinned_points));
+    CURuntime::assertCudaSuccess(cuMemFree(reinterpret_cast<CUdeviceptr>(overviewDevicePoints)));
+    overviewDevicePoints = nullptr;
+    overviewCapacity = 0;
+    isOverviewUploadInFlight = false;
+}
+
+uint32_t LoaderGpuVersion::overviewBeginDrop(uint64_t estimated_points){
+    std::lock_guard<std::mutex> lock(overviewMtx);
+    const uint32_t id = overviewNextDropId++;   // also names the drop for the camera moves
+    if(!overviewPinnedPoints){ return id; }
+
+    LoaderOverviewDrop drop = {};
+    drop.id = id;
+    drop.first = overviewWritten;
+    // When the drop would not fit in what is left of the buffer, an even subsample of its chunk
+    // points is drawn (they all go to the octree anyway)
+    const uint64_t free_points = overviewCapacity > overviewWritten ? overviewCapacity - overviewWritten : 0;
+    if(free_points == 0){
+        drop.keep_stride = std::numeric_limits<uint32_t>::max();
+    } else {
+        const uint64_t stride = (estimated_points + free_points - 1) / free_points;
+        drop.keep_stride = static_cast<uint32_t>(std::clamp<uint64_t>(stride, 1, std::numeric_limits<uint32_t>::max()));
+    }
+    overviewDrops.push_back(std::move(drop));
+    return id;
+}
+
+void LoaderGpuVersion::overviewAppend(uint32_t drop_id, const CPoint* points, uint64_t nb_points){
+    if(nb_points == 0){ return; }
+    std::lock_guard<std::mutex> lock(overviewMtx);
+    if(!overviewPinnedPoints){ return; }
+    LoaderOverviewDrop* drop = nullptr;
+    for(LoaderOverviewDrop& candidate : overviewDrops){
+        if(candidate.id == drop_id){ drop = &candidate; break; }
+    }
+    if(!drop){ return; }
+
+    // Append-only: the main thread uploads [uploaded, written), never what is written here
+    for(uint64_t i = 0; i < nb_points; i++){
+        const bool is_kept = (drop->nb_offered++ % drop->keep_stride) == 0;
+        if(!is_kept){ continue; }
+        if(overviewWritten >= overviewCapacity){ break; }   // full (estimate too low): not drawn before the octree
+        overviewPinnedPoints[overviewWritten++] = points[i];
+    }
+}
+
+void LoaderGpuVersion::overviewEndDrop(uint32_t drop_id, const std::string& record_name){
+    std::lock_guard<std::mutex> lock(overviewMtx);
+    for(LoaderOverviewDrop& drop : overviewDrops){
+        if(drop.id != drop_id){ continue; }
+        drop.is_ended = true;
+        drop.record_name = record_name;
+        return;
+    }
+}
+
+void LoaderGpuVersion::updateOverview(){
+    if(!overviewDevicePoints){ return; }
+
+    // 1. The upload in flight is complete: its points are drawn from now on
+    if(isOverviewUploadInFlight){
+        const CUresult res = cuEventQuery(overviewUploadEvent);
+        if(res != CUDA_ERROR_NOT_READY){
+            CURuntime::assertCudaSuccess(res);
+            isOverviewUploadInFlight = false;
+            overviewUploaded = overviewUploadEnd;
+        }
+    }
+
+    // 2. Retire the drops the octree draws: every overview batch of the drop inserted (`fetchFromDevice'
+    //    counted them just before; an inserted batch is in the resident nodes, drawn by the device
+    //    from the same frame on). In order: the oldest drop starts the drawn range
+    while(true){
+        LoaderOverviewDrop front = {};
+        {
+            std::lock_guard<std::mutex> lock(overviewMtx);
+            if(overviewDrops.empty()){ break; }
+            front = overviewDrops.front();
+        }
+        if(!front.is_ended){ break; }
+        bool is_in_octree = true;   // a drop without chunk points has no overview batch
+        if(!front.record_name.empty()){
+            std::lock_guard<std::mutex> lock(filesRecordMtx);
+            auto it = filesRecord.find(front.record_name);
+            is_in_octree = (it == filesRecord.end())
+                || (it->second.nb_batches_inserted.load() >= it->second.nb_batches);
+        }
+        if(!is_in_octree){ break; }
+        std::lock_guard<std::mutex> lock(overviewMtx);
+        if(!overviewDrops.empty() && overviewDrops.front().id == front.id){ overviewDrops.pop_front(); }
+    }
+
+    // 3. Every drop retired: the buffer starts again from 0 (nothing of it is drawn anymore; the
+    //    next upload waits for the draws still in flight, see `overviewDrawnEvent')
+    uint64_t written = 0;
+    {
+        std::lock_guard<std::mutex> lock(overviewMtx);
+        if(overviewDrops.empty() && !isOverviewUploadInFlight && overviewWritten > 0){
+            overviewWritten = 0;
+            overviewUploaded = 0;
+            overviewUploadEnd = 0;
+        }
+        written = overviewWritten;
+        overviewDrawBegin = overviewDrops.empty() ? written : overviewDrops.front().first;
+    }
+
+    // 4. Upload what was appended since the last upload (one copy in flight at a time)
+    if(!isOverviewUploadInFlight && written > overviewUploaded){
+        CURuntime::assertCudaSuccess(cuStreamWaitEvent(overviewStream, overviewDrawnEvent, 0));
+        CURuntime::assertCudaSuccess(cuMemcpyHtoDAsync(
+            reinterpret_cast<CUdeviceptr>(overviewDevicePoints + overviewUploaded),
+            overviewPinnedPoints + overviewUploaded,
+            (written - overviewUploaded) * sizeof(CPoint),
+            overviewStream
+        ));
+        CURuntime::assertCudaSuccess(cuEventRecord(overviewUploadEvent, overviewStream));
+        overviewUploadEnd = written;
+        isOverviewUploadInFlight = true;
+    }
+}
+
+bool LoaderGpuVersion::overviewDrawRange(uint64_t& first, uint32_t& nb_points){
+    first = 0;
+    nb_points = 0;
+    if(!overviewDevicePoints || overviewUploaded <= overviewDrawBegin){ return false; }
+    first = overviewDrawBegin;
+    nb_points = static_cast<uint32_t>(std::min<uint64_t>(overviewUploaded - overviewDrawBegin, std::numeric_limits<uint32_t>::max()));
+    return true;
+}
+
+void LoaderGpuVersion::overviewRecordDrawn(){
+    if(!overviewDevicePoints){ return; }
+    // Same stream as the draws (the default stream)
+    CURuntime::assertCudaSuccess(cuEventRecord(overviewDrawnEvent, 0));
+}
+
+
+void LoaderGpuVersion::requestFocus(const LoaderFocusRequest& request){
+    std::lock_guard<std::mutex> lock(focusRequestMtx);
+    LoaderFocusRequest next = request;
+    // The first move of the same drop was not applied yet: the correction replaces it, as a first move
+    if(next.is_refinement && focusRequest && focusRequest->drop_id == next.drop_id && !focusRequest->is_refinement){
+        next.is_refinement = false;
+    }
+    focusRequest = next;
+}
+
+void LoaderGpuVersion::applyFocusRequest(){
+    std::optional<LoaderFocusRequest> request = std::nullopt;
+    {
+        std::lock_guard<std::mutex> lock(focusRequestMtx);
+        request.swap(focusRequest);
+    }
+    if(!request || !autoFocusOnDrop){ return; }
+
+    auto& controls = *Runtime::controls;
+    if(request->is_refinement){
+        // Only if the camera is still where the first move of this drop put it: never fight the user
+        const bool is_untouched = lastAutoFocus.is_valid && lastAutoFocus.drop_id == request->drop_id
+            && controls.yaw == lastAutoFocus.yaw && controls.pitch == lastAutoFocus.pitch
+            && controls.radius == lastAutoFocus.radius && controls.target == lastAutoFocus.target;
+        if(!is_untouched){ return; }
+    }
+
+    glm::vec3 mins = request->mins;
+    glm::vec3 maxs = request->maxs;
+    if(!(glm::length(maxs - mins) > 1e-6f)){   // a single point: some room around it
+        mins -= glm::vec3(1.0f);
+        maxs += glm::vec3(1.0f);
+    }
+    println("Focusing on the dropped files: ({}, {}, {}) - ({}, {}, {})", mins.x, mins.y, mins.z, maxs.x, maxs.y, maxs.z);
+    controls.focus(mins, maxs, 1.f);
+    lastAutoFocus = {true, request->drop_id, controls.yaw, controls.pitch, controls.radius, controls.target};
+}
+
+
+
 namespace {
 /// True on a thread while it runs `loadingRoutine' (`stopLoading' must not wait for itself)
 thread_local bool loaderIsInsideLoadingRoutine = false;
@@ -761,10 +993,16 @@ void LoaderGpuVersion::loadingRoutine(){
 }
 
 bool LoaderGpuVersion::run(CuRast* editor, CUcontext* context){
+	// Camera move asked by a drop (before the snapshot: the loader ranks with the new camera)
+	applyFocusRequest();
 	updateCameraSnapshot();
 
 	// Check if batches are done on GPU side
 	fetchFromDevice();
+
+	// Chunk points of the drops being read (see `initOverview'): after `fetchFromDevice', which
+	// counts the inserted overview batches
+	updateOverview();
 
 	// Preview of the loaded batches in view (before sending: see `updatePreview')
 	updatePreview();
@@ -954,10 +1192,18 @@ struct LoaderPointConverter {
 	}
 };
 
+/// The progressive overview gets the chunk points of a large file every this many points, or every
+/// `LOADER_OVERVIEW_PUBLISH_SECONDS' (one seek per point: slow on a hard drive), and at its end
+constexpr uint64_t LOADER_OVERVIEW_PUBLISH_INTERVAL = 4096;
+constexpr double LOADER_OVERVIEW_PUBLISH_SECONDS = 0.05;
+
 /// The overview sample of a file: the first point of every LAZ chunk (stored uncompressed, so
 /// seeking to it and reading it decompresses nothing else), or every `OVERVIEW_FALLBACK_STRIDE'-th
 /// point for uncompressed LAS files and LAZ files with variable-size chunks
-std::vector<CPoint> loaderReadChunkPoints(const LoaderFileEntry& entry, uint64_t& stride_out){
+/// `on_points' (if set) receives the points as they are read (see `LoaderGpuVersion::overviewAppend')
+std::vector<CPoint> loaderReadChunkPoints(const LoaderFileEntry& entry, uint64_t& stride_out,
+	const std::function<void(const CPoint*, uint64_t)>& on_points = nullptr
+){
 	stride_out = 0;
 	std::vector<CPoint> points = {};
 	if(entry.num_points == 0){return points;}
@@ -998,6 +1244,14 @@ std::vector<CPoint> loaderReadChunkPoints(const LoaderFileEntry& entry, uint64_t
 
 	const LoaderPointConverter convert(*entry.header);
 	points.reserve((entry.num_points + stride - 1) / stride);
+	uint64_t nb_published = 0;
+	auto last_publish = std::chrono::steady_clock::now();
+	auto publish = [&](){
+		if(!on_points || points.size() == nb_published){return;}
+		on_points(points.data() + nb_published, points.size() - nb_published);
+		nb_published = points.size();
+		last_publish = std::chrono::steady_clock::now();
+	};
 	for(uint64_t index = 0; index < entry.num_points; index += stride){
 		// The first decoding reads the chunk table and may log (LASzip logging is global and not
 		// thread-safe): serialised like the opening
@@ -1006,29 +1260,39 @@ std::vector<CPoint> loaderReadChunkPoints(const LoaderFileEntry& entry, uint64_t
 		if(laszip_seek_point(laszip_reader, static_cast<laszip_I64>(index))){break;}
 		if(laszip_read_point(laszip_reader)){break;}
 		convert(laz_point, points.emplace_back());
+		if(on_points && (points.size() - nb_published >= LOADER_OVERVIEW_PUBLISH_INTERVAL
+			|| std::chrono::duration<double>(std::chrono::steady_clock::now() - last_publish).count() >= LOADER_OVERVIEW_PUBLISH_SECONDS)
+		){ publish(); }
 	}
+	publish();
 
 	laszip_close_reader(laszip_reader);
 	laszip_destroy(laszip_reader);
 	return points;
 }
 
+/// True if the bounding box of the header is usable
+bool loaderHeaderBoundsAreValid(const laszip_header& h){
+	return std::isfinite(h.min_x) && std::isfinite(h.min_y) && std::isfinite(h.min_z)
+		&& std::isfinite(h.max_x) && std::isfinite(h.max_y) && std::isfinite(h.max_z)
+		&& h.min_x <= h.max_x && h.min_y <= h.max_y && h.min_z <= h.max_z;
+}
+
 /// Union of the header bounding boxes of the registered files (headers with invalid bounds are
-/// skipped); false if there is none
+/// skipped, and counted in `nb_invalid'); false if there is none
 bool loaderHeadersBounds(const std::vector<std::optional<LoaderFileEntry>>& entries,
-	glm::vec3& mins, glm::vec3& maxs
+	glm::vec3& mins, glm::vec3& maxs, uint32_t* nb_invalid = nullptr
 ){
 	double min_x =  std::numeric_limits<double>::infinity(), min_y = min_x, min_z = min_x;
 	double max_x = -std::numeric_limits<double>::infinity(), max_y = max_x, max_z = max_x;
 	bool has_bounds = false;
+	if(nb_invalid){ *nb_invalid = 0; }
 	for(const std::optional<LoaderFileEntry>& entry : entries){
 		if(!entry){continue;}
 		const laszip_header& h = *entry->header;
-		const bool is_valid = std::isfinite(h.min_x) && std::isfinite(h.min_y) && std::isfinite(h.min_z)
-			&& std::isfinite(h.max_x) && std::isfinite(h.max_y) && std::isfinite(h.max_z)
-			&& h.min_x <= h.max_x && h.min_y <= h.max_y && h.min_z <= h.max_z;
-		if(!is_valid){
+		if(!loaderHeaderBoundsAreValid(h)){
 			println("WARNING: '{}' has invalid header bounds, not used for the initial octree root", *entry->file);
+			if(nb_invalid){ (*nb_invalid)++; }
 			continue;
 		}
 		min_x = std::min(min_x, h.min_x); min_y = std::min(min_y, h.min_y); min_z = std::min(min_z, h.min_z);
@@ -1057,12 +1321,13 @@ LoaderFirstOverview& loaderFirstOverview(){
 }
 
 /// Mix the overview samples of all the files into batches that are sent before any other batch
-void loaderCreateOverviewBatches(const std::vector<std::optional<LoaderFileEntry>>& entries,
+/// Returns the `filesRecord' entry of these batches ("" if there are none)
+std::string loaderCreateOverviewBatches(const std::vector<std::optional<LoaderFileEntry>>& entries,
 	const std::vector<std::vector<CPoint>>& samples
 ){
 	uint64_t nb_samples = 0;
 	for(const std::vector<CPoint>& file_samples : samples){ nb_samples += file_samples.size(); }
-	if(nb_samples == 0){return;}
+	if(nb_samples == 0){return {};}
 
 	// All the samples, shuffled so that every overview batch spans every file
 	std::vector<CPoint> all_samples = {};
@@ -1165,10 +1430,13 @@ void loaderCreateOverviewBatches(const std::vector<std::optional<LoaderFileEntry
 	}
 
 	// All at once, so that they are sent together
-	std::lock_guard<std::mutex> lock(LoaderGpuVersion::loadedBatchesMtx);
-	LoaderGpuVersion::loadedOverviewBatches.insert(LoaderGpuVersion::loadedOverviewBatches.end(),
-		overview_batches.begin(), overview_batches.end()
-	);
+	{
+		std::lock_guard<std::mutex> lock(LoaderGpuVersion::loadedBatchesMtx);
+		LoaderGpuVersion::loadedOverviewBatches.insert(LoaderGpuVersion::loadedOverviewBatches.end(),
+			overview_batches.begin(), overview_batches.end()
+		);
+	}
+	return name;
 }
 
 } // namespace
@@ -1211,12 +1479,12 @@ void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files)
 	// parallelism: every core. Only this step: the regular batches are then loaded by the
 	// `nbLoadingThreads()' loading workers, as before
 	const uint32_t nb_overview_threads = std::max(1u, std::thread::hardware_concurrency());
-	auto for_each_file = [&](auto func){
-		const uint32_t nb_threads = std::max(1u, std::min<uint32_t>(nb_overview_threads, static_cast<uint32_t>(indices.size())));
+	auto for_each_file = [&](const std::vector<uint32_t>& order, auto func){
+		const uint32_t nb_threads = std::max(1u, std::min<uint32_t>(nb_overview_threads, static_cast<uint32_t>(order.size())));
 		std::atomic<uint32_t> next{0};
 		auto work = [&](){
-			for(uint32_t k = next.fetch_add(1); k < indices.size(); k = next.fetch_add(1)){
-				func(indices[k]);
+			for(uint32_t k = next.fetch_add(1); k < order.size(); k = next.fetch_add(1)){
+				func(order[k]);
 			}
 		};
 		std::vector<std::thread> pool;
@@ -1228,28 +1496,91 @@ void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files)
 
 	// 1. Register every file (headers)
 	std::vector<std::optional<LoaderFileEntry>> entries(files.size());
-	for_each_file([&](uint32_t i){ entries[i] = loaderRegisterFile(files[i]); });
+	for_each_file(indices, [&](uint32_t i){ entries[i] = loaderRegisterFile(files[i]); });
 
 	// The first dropped files give the initial bounding volume of the octree root (the union of their
 	// header bounding boxes), before any of their batches is queued: the root is built from it
 	// instead of from the first points (only the first proposal counts, see `proposeInitialAABB')
-	{
-		glm::vec3 mins = glm::vec3(0.0f);
-		glm::vec3 maxs = glm::vec3(0.0f);
-		if(loaderHeadersBounds(entries, mins, maxs)){
-			GpuVersion::proposeInitialAABB(mins, maxs);
-		}
+	glm::vec3 header_mins = glm::vec3(0.0f);
+	glm::vec3 header_maxs = glm::vec3(0.0f);
+	uint32_t nb_invalid_headers = 0;
+	const bool has_header_bounds = loaderHeadersBounds(entries, header_mins, header_maxs, &nb_invalid_headers);
+	if(has_header_bounds){
+		GpuVersion::proposeInitialAABB(header_mins, header_maxs);
 	}
 
-	// 2. Overview: the chunk points of every file, sent before anything else
+	// The progressive overview of this drop (see `initOverview'): about one chunk point per
+	// `OVERVIEW_FALLBACK_STRIDE' points (the LASzip default chunk size) is expected
+	uint64_t nb_expected_samples = 0;
+	for(const std::optional<LoaderFileEntry>& entry : entries){
+		if(!entry){continue;}
+		const uint64_t stride = std::max<uint64_t>(1, OocSimLodSettings::OVERVIEW_FALLBACK_STRIDE);
+		nb_expected_samples += (entry->num_points + stride - 1) / stride;
+	}
+	const uint32_t drop_id = overviewBeginDrop(nb_expected_samples);
+
+	// The camera frames the dropped files now, before any of their points is read (main thread, next
+	// frame, if `autoFocusOnDrop'): the overview fills the view as it is read
+	if(has_header_bounds){
+		requestFocus({drop_id, header_mins, header_maxs, false});
+	}
+
+	// Order of the files for the overview (`overviewFillOrder'; approximate: every core reads files)
+	std::vector<uint32_t> overview_order = {};
+	for(uint32_t i : indices){ if(entries[i]){ overview_order.push_back(i); } }
+	const uint32_t fill_order = overviewFillOrder.load();
+	if(fill_order == OocSimLodSettings::OVERVIEW_FILL_SHUFFLED){
+		std::shuffle(overview_order.begin(), overview_order.end(), std::mt19937(std::random_device{}()));
+	} else if(fill_order == OocSimLodSettings::OVERVIEW_FILL_CENTER_FIRST && has_header_bounds){
+		// By distance of the centre of each file (header) to the centre of the drop; the files without
+		// valid header bounds last
+		const glm::dvec3 centre = 0.5 * (glm::dvec3(header_mins) + glm::dvec3(header_maxs));
+		std::vector<double> distances(files.size(), std::numeric_limits<double>::infinity());
+		for(uint32_t i : overview_order){
+			const laszip_header& h = *entries[i]->header;
+			if(!loaderHeaderBoundsAreValid(h)){continue;}
+			const glm::dvec3 file_centre = 0.5 * glm::dvec3(h.min_x + h.max_x, h.min_y + h.max_y, h.min_z + h.max_z);
+			distances[i] = glm::length(file_centre - centre);
+		}
+		std::stable_sort(overview_order.begin(), overview_order.end(), [&](uint32_t a, uint32_t b){
+			return distances[a] < distances[b];
+		});
+	}
+
+	// 2. Overview: the chunk points of every file, drawn as they are read (progressive overview), then
+	//    inserted in the octree before anything else once every file is read
 	std::vector<std::vector<CPoint>> samples(files.size());
 	std::vector<uint64_t> strides(files.size(), 0);
+	auto on_points = [drop_id](const CPoint* points, uint64_t nb_points){
+		LoaderGpuVersion::overviewAppend(drop_id, points, nb_points);
+	};
 	// Full parallelism: no decoding slot here (the slots only limit the loading workers)
-	for_each_file([&](uint32_t i){
-		if(!entries[i]){ return; }
-		samples[i] = loaderReadChunkPoints(*entries[i], strides[i]);
+	for_each_file(overview_order, [&](uint32_t i){
+		samples[i] = loaderReadChunkPoints(*entries[i], strides[i], on_points);
 	});
-	loaderCreateOverviewBatches(entries, samples);
+	const std::string overview_record = loaderCreateOverviewBatches(entries, samples);
+	overviewEndDrop(drop_id, overview_record);
+
+	// Exact bounds of the drop, from its chunk points: the camera moves again if the header bounds
+	// were missing, invalid or wrong (only if it is still where the first move put it)
+	{
+		BatchBounds bounds = {};
+		for(const std::vector<CPoint>& file_samples : samples){
+			for(const CPoint& point : file_samples){ bounds.extend(point.position); }
+		}
+		if(bounds.isValid()){
+			bool is_header_wrong = !has_header_bounds || nb_invalid_headers > 0;
+			if(!is_header_wrong){
+				const glm::vec3 margin = glm::vec3(0.01f * glm::length(header_maxs - header_mins) + 1e-3f);
+				const glm::vec3 lo = header_mins - margin;
+				const glm::vec3 hi = header_maxs + margin;
+				is_header_wrong = glm::any(glm::lessThan(bounds.mins, lo)) || glm::any(glm::greaterThan(bounds.maxs, hi));
+			}
+			if(is_header_wrong){
+				requestFocus({drop_id, bounds.mins, bounds.maxs, has_header_bounds});
+			}
+		}
+	}
 
 	// 3. The regular batches of every file
 	for(uint32_t i = 0; i < entries.size(); i++){
@@ -1828,6 +2159,25 @@ void LoaderGpuVersion::filesRecordUi(){
             Runtime::controls->focus(mins, maxs, 1.f);
         }
         if (!has_first_overview) { ImGui::EndDisabled(); }
+
+        // Drops: camera move and order of the progressive overview (settings.toml: AUTO_FOCUS_ON_DROP,
+        // OVERVIEW_FILL_ORDER); they apply to the next drop
+        ImGui::Checkbox("Auto focus on drop", &autoFocusOnDrop);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Move the camera onto the dropped files as soon as their headers are read");
+        }
+        const char* fill_orders[] = {"As dropped", "Shuffled", "Center first"};
+        int fill_order = static_cast<int>(std::min<uint32_t>(overviewFillOrder.load(), 2u));
+        ImGui::SetNextItemWidth(160.0f);
+        if (ImGui::Combo("Overview fill order", &fill_order, fill_orders, IM_ARRAYSIZE(fill_orders))) {
+            overviewFillOrder = static_cast<uint32_t>(fill_order);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Order in which the files of a drop are read for the overview:\n"
+                "  As dropped: folder order (a tiled dataset fills tile after tile)\n"
+                "  Shuffled: random, the whole area fills evenly\n"
+                "  Center first: from the centre of the dropped area outwards");
+        }
         ImGui::Separator();
     }
 

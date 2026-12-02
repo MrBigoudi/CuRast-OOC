@@ -337,6 +337,19 @@ PENDING_SUMMARY_REFRESH_SECONDS = 0.05
 MAX_LOAD_ATTEMPTS = 3
 ### Stride of the overview sample when the LAZ chunk points can't be used (50000 = LASzip default chunk size)
 OVERVIEW_FALLBACK_STRIDE = 50_000
+### Progressive overview: the chunk points are drawn as soon as they are read (before every file of the
+### drop is read and the overview is inserted in the octree), from a buffer of at most this many points
+### (16 bytes per point of device memory, as much pinned host memory; one point per LAZ chunk, so 2M
+### points hold the overview of ~100 billion points). 0 = disabled
+### With DERIVE_AUTOMATIC_PROPERTIES, reduced to take at most 2% of the usable memory
+OVERVIEW_BUFFER_MAX_POINTS = 2_000_000
+### Order in which the files of a drop are read for the overview (also in the File Explorer window):
+###   "as_dropped"   (folder order: a dataset tiled by name fills tile after tile)
+###   "shuffled"     (random: the whole area fills evenly, denser and denser)
+###   "center_first" (from the centre of the dropped area outwards)
+OVERVIEW_FILL_ORDER = "shuffled"
+### Move the camera onto the dropped files as soon as their headers are read (also in the File Explorer window)
+AUTO_FOCUS_ON_DROP = true
 
 ### Preview of the loaded batches not sent yet: PREVIEW_NB_REGIONS (at most 32) regions of
 ### PREVIEW_POINTS_PER_REGION points (16 bytes per point of device memory, as much pinned host memory)

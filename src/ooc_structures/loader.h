@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <optional>
 #include <thread>
 
 /// The state of a batch
@@ -118,6 +119,34 @@ struct LoaderPreviewUploadJob {
     uint32_t nb_points = 0;                                   // subsample size (<= points per region)
     std::shared_ptr<std::vector<CPoint>> points = nullptr;    // source, kept alive while it is read
     CUevent upload_event = nullptr;                           // event of the region
+};
+
+/// A drop being shown by the progressive overview (see `LoaderGpuVersion::initOverview')
+struct LoaderOverviewDrop {
+    uint32_t id = 0;
+    uint64_t first = 0;               // index of its first point in the overview buffer
+    uint32_t keep_stride = 1;         // one chunk point out of this many is drawn (the buffer is full)
+    uint64_t nb_offered = 0;          // chunk points offered so far (for the stride)
+    bool is_ended = false;            // every file was read, its overview batches exist
+    std::string record_name = {};     // `filesRecord' entry of its overview batches ("" if none)
+};
+
+/// Camera move asked by a drop (see `LoaderGpuVersion::requestFocus')
+struct LoaderFocusRequest {
+    uint32_t drop_id = 0;
+    glm::vec3 mins = glm::vec3(0.0f);
+    glm::vec3 maxs = glm::vec3(0.0f);
+    /// Correction once the chunk points are read (bad header bounds): only applied if the camera is
+    /// still where the first move of the same drop put it
+    bool is_refinement = false;
+};
+
+/// Camera as the last automatic move left it (see `LoaderGpuVersion::applyFocusRequest')
+struct LoaderAutoFocusState {
+    bool is_valid = false;
+    uint32_t drop_id = 0;
+    double yaw = 0.0, pitch = 0.0, radius = 0.0;
+    glm::dvec3 target = glm::dvec3(0.0);
 };
 
 /// One `sendToDevice' upload in flight on the loading stream (see `LoaderGpuVersion::fetchFromDevice')
@@ -388,4 +417,63 @@ struct LoaderGpuVersion {
     static bool previewDrawCounts(LoaderPreviewCounts& counts);
     /// After the preview draw (main thread)
     static void previewRecordDrawn();
+
+    /// Progressive overview ("stage 0", see `OocSimLodSettings::OVERVIEW_BUFFER_MAX_POINTS'): the
+    /// chunk points of a drop are drawn as soon as they are read, from an append-only buffer, instead
+    /// of once every file of the drop is read. The octree is not involved meanwhile: the overview
+    /// batches are still created once every file is read (shuffled over the whole drop, the root comes
+    /// from the headers anyway), then sent and inserted as before
+    ///  - the readers append their points (per file, and every `LOADER_OVERVIEW_PUBLISH_INTERVAL'
+    ///    points inside a large file) to the pinned buffer (`overviewAppend')
+    ///  - every frame, the main thread uploads what was appended since (`updateOverview') and draws
+    ///    every point uploaded so far
+    ///  - a drop stays drawn until the octree draws it: every overview batch of the drop inserted
+    ///    (until then both draw the same points, which does no harm). Then the drop is retired; once
+    ///    every drop is retired, the buffer starts again from 0
+    static inline CPoint* overviewPinnedPoints = nullptr;
+    static inline CPoint* overviewDevicePoints = nullptr;
+    static inline uint64_t overviewCapacity = 0;
+    /// Guards the cursor and the drops (the readers append, the main thread retires)
+    static inline std::mutex overviewMtx;
+    static inline uint64_t overviewWritten = 0;                   // cursor (pinned buffer)
+    static inline std::deque<LoaderOverviewDrop> overviewDrops = {};
+    static inline uint32_t overviewNextDropId = 1;
+    /// Main thread only
+    static inline uint64_t overviewUploaded = 0;                  // [0, this) is on the device
+    static inline uint64_t overviewUploadEnd = 0;                 // end of the upload in flight
+    static inline bool isOverviewUploadInFlight = false;
+    static inline uint64_t overviewDrawBegin = 0;                 // drawn: [begin, overviewUploaded)
+    static inline CUstream overviewStream = nullptr;
+    static inline CUevent overviewUploadEvent = nullptr;
+    /// Recorded after every overview draw: an upload only overwrites device points (after a reset
+    /// to 0) once the draws launched before have read them
+    static inline CUevent overviewDrawnEvent = nullptr;
+    static void initOverview();
+    static void destroyOverview();
+    /// A drop starts (its headers are read): `estimated_points' chunk points expected
+    static uint32_t overviewBeginDrop(uint64_t estimated_points);
+    /// Any thread: chunk points read for the drop (the buffer keeps what fits)
+    static void overviewAppend(uint32_t drop_id, const CPoint* points, uint64_t nb_points);
+    /// Every file of the drop was read; its overview batches are in `filesRecord[record_name]'
+    static void overviewEndDrop(uint32_t drop_id, const std::string& record_name);
+    /// Main thread, every frame: upload, retire, reset
+    static void updateOverview();
+    /// Points to draw (main thread): false if none
+    static bool overviewDrawRange(uint64_t& first, uint32_t& nb_points);
+    /// After the overview draw (main thread)
+    static void overviewRecordDrawn();
+
+    /// Camera: a drop asks to frame its files (`requestFocus', any thread), the main thread does it at
+    /// the start of the next frame (`applyFocusRequest', in `run') if `autoFocusOnDrop' is set
+    /// Initial values from `OocSimLodSettings::AUTO_FOCUS_ON_DROP' / `OVERVIEW_FILL_ORDER', changed
+    /// in the File Explorer window
+    static inline bool autoFocusOnDrop = true;                    // main thread only
+    static inline std::atomic<uint32_t> overviewFillOrder{OocSimLodSettings::OVERVIEW_FILL_SHUFFLED};
+    static inline std::mutex focusRequestMtx;
+    static inline std::optional<LoaderFocusRequest> focusRequest = std::nullopt;   // the latest one
+    /// Camera as the last automatic move left it (main thread): a refinement is only applied if the
+    /// camera has not moved since
+    static inline LoaderAutoFocusState lastAutoFocus = {};
+    static void requestFocus(const LoaderFocusRequest& request);
+    static void applyFocusRequest();
 };

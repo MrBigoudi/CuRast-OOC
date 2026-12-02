@@ -2862,6 +2862,24 @@ void GpuVersion::renderOctree(RenderTarget& target){
             }
             LoaderGpuVersion::previewRecordDrawn();
         }
+
+        // Chunk points of the drops being read, until the octree draws them (progressive overview,
+        // see `LoaderGpuVersion::initOverview'): the preview kernel with a single region
+        if(LoaderGpuVersion::overviewDevicePoints){
+            uint64_t overview_first = 0;
+            uint32_t overview_nb_points = 0;
+            if(LoaderGpuVersion::overviewDrawRange(overview_first, overview_nb_points)){
+                CPoint* overview_points = LoaderGpuVersion::overviewDevicePoints + overview_first;
+                uint32_t overview_nb_regions = 1;
+                LoaderPreviewCounts overview_counts = {};
+                overview_counts.counts[0] = overview_nb_points;
+                prog->launch("kernel_draw_preview_batches", {
+                    &renderingTarget, &renderingSettings,
+                    &overview_points, &overview_nb_points, &overview_nb_regions, &overview_counts
+                }, launch_settings);
+            }
+            LoaderGpuVersion::overviewRecordDrawn();
+        }
     }
 
     updateHostCache();

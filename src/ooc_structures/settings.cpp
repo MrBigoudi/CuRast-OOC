@@ -231,6 +231,18 @@ void OocSimLodSettings::init_loader(){
     PENDING_SUMMARY_REFRESH_SECONDS = init_field<double>("PENDING_SUMMARY_REFRESH_SECONDS", 0.05);
     MAX_LOAD_ATTEMPTS = init_field<uint32_t>("MAX_LOAD_ATTEMPTS", 3);
     OVERVIEW_FALLBACK_STRIDE = init_field<uint32_t>("OVERVIEW_FALLBACK_STRIDE", 50'000);
+    OVERVIEW_BUFFER_MAX_POINTS = init_field<uint32_t>("OVERVIEW_BUFFER_MAX_POINTS", 2'000'000);
+    {
+        const std::string order = init_field<std::string>("OVERVIEW_FILL_ORDER", "shuffled");
+        if(order == "as_dropped"){ OVERVIEW_FILL_ORDER = OVERVIEW_FILL_AS_DROPPED; }
+        else if(order == "shuffled"){ OVERVIEW_FILL_ORDER = OVERVIEW_FILL_SHUFFLED; }
+        else if(order == "center_first"){ OVERVIEW_FILL_ORDER = OVERVIEW_FILL_CENTER_FIRST; }
+        else {
+            println("WARNING: unknown OVERVIEW_FILL_ORDER '{}' (as_dropped, shuffled or center_first): shuffled is used", order);
+            OVERVIEW_FILL_ORDER = OVERVIEW_FILL_SHUFFLED;
+        }
+    }
+    AUTO_FOCUS_ON_DROP = init_field<bool>("AUTO_FOCUS_ON_DROP", true);
     PREVIEW_ENABLED = init_field<bool>("PREVIEW_ENABLED", true);
     PREVIEW_NB_REGIONS = init_field<uint32_t>("PREVIEW_NB_REGIONS", 16);
     PREVIEW_POINTS_PER_REGION = init_field<uint32_t>("PREVIEW_POINTS_PER_REGION", 262'144);
@@ -298,12 +310,13 @@ void OocSimLodSettings::init_default(){
         uint32_t max_nb_nodes;
         uint64_t vis_ram_cache;
         uint32_t preview_points_per_region;
+        uint32_t overview_buffer_points;
     };
     static const Requested requested = {
         MAX_NB_RENDERED_POINTS, MAX_NB_RENDERED_LARGE_POINTS,
         MAX_NB_RENDERED_VOXELS, MAX_NB_RENDERED_SIDE_VOXELS,
         MAX_BATCHES_PER_OCTREE_UPDATE, MAX_NB_NODES_TO_EXCHANGE, MAX_NB_NODES,
-        VIS_RAM_CACHE_MAX_BYTES, PREVIEW_POINTS_PER_REGION
+        VIS_RAM_CACHE_MAX_BYTES, PREVIEW_POINTS_PER_REGION, OVERVIEW_BUFFER_MAX_POINTS
     };
 
     constexpr double MB = 1024.0 * 1024.0;
@@ -497,6 +510,19 @@ void OocSimLodSettings::init_default(){
         : 0.0;
 
     // ===================================================================================================
+    // 6b. Progressive overview buffer: the toml size (2M points = 32 MB: one point per LAZ chunk, i.e.
+    //     the overview of ~100 billion points), at most 2% of the usable memory. Points beyond it are
+    //     still inserted in the octree, they are just not drawn before (see `LoaderGpuVersion::initOverview')
+    // ===================================================================================================
+    constexpr double OVERVIEW_MEMORY_FRACTION = 0.02;
+    if(requested.overview_buffer_points > 0){
+        const double points_fit = OVERVIEW_MEMORY_FRACTION * usable / point_bytes;
+        OVERVIEW_BUFFER_MAX_POINTS = toU32(std::min<uint64_t>(requested.overview_buffer_points,
+            std::max<uint64_t>(65'536, roundDown(points_fit, 1024))));
+    }
+    const double overview_memory = double(OVERVIEW_BUFFER_MAX_POINTS) * point_bytes;
+
+    // ===================================================================================================
     // 7. Octree update size and pools, sized together
     // ===================================================================================================
     // Everything else depends on the number of points of one octree update,
@@ -550,7 +576,7 @@ void OocSimLodSettings::init_default(){
         + NODES_PER_RESIDENT_NODE * node_bytes
         + 2.0 * sizeof(CIdAABB);   // updates cache (x 2 for its prefix scan), per cached node
 
-    const double fixed_memory = rendering_memory + node_ids_memory + exchange_memory + preview_memory;
+    const double fixed_memory = rendering_memory + node_ids_memory + exchange_memory + preview_memory + overview_memory;
     const double update_point_bytes = batch_point_bytes
         + SPILLING_POINTS_PER_UPDATE_POINT * spilled_point_bytes
         + BACKLOG_VOXELS_PER_UPDATE_POINT * backlog_voxel_bytes;
@@ -635,6 +661,7 @@ void OocSimLodSettings::init_default(){
         "    - node ids            {}  ({} ids)\n"
         "    - exchange            {}  ({} nodes)\n"
         "    - loader preview      {}\n"
+        "    - loader overview     {}  ({} points)\n"
         "    - octree update       {}  ({} batches, {} spilling points, {} backlog voxels)\n"
         "    - pools               {}  (cache {} + transient {} nodes: {} chunks, {} grids, {} nodes)\n"
         "    planned {} | left for the reserve {}\n"
@@ -645,6 +672,7 @@ void OocSimLodSettings::init_default(){
         mb(node_ids_memory), MAX_NB_NODES,
         mb(exchange_memory), MAX_NB_NODES_TO_EXCHANGE,
         mb(preview_memory),
+        mb(overview_memory), OVERVIEW_BUFFER_MAX_POINTS,
         mb(update_memory), MAX_BATCHES_PER_OCTREE_UPDATE, MAX_NB_SPILLING_POINTS, MAX_NB_BACKLOG_VOXELS,
         mb(pools_memory), LRU_UPDATES_CACHE_SIZE, transient, NB_ALLOCABLE_CHUNKS, NB_ALLOCABLE_GRIDS, NB_ALLOCABLE_NODES,
         mb(planned), mb(DEVICE_AVAILABLE_MEMORY - planned),
@@ -803,6 +831,10 @@ void OocSimLodSettings::display(){
     println("    - PENDING_SUMMARY_REFRESH_SECONDS: {}", PENDING_SUMMARY_REFRESH_SECONDS);
     println("    - MAX_LOAD_ATTEMPTS: {}", MAX_LOAD_ATTEMPTS);
     println("    - OVERVIEW_FALLBACK_STRIDE: {}", OVERVIEW_FALLBACK_STRIDE);
+    println("    - OVERVIEW_BUFFER_MAX_POINTS: {}", OVERVIEW_BUFFER_MAX_POINTS);
+    println("    - OVERVIEW_FILL_ORDER: {}", OVERVIEW_FILL_ORDER == OVERVIEW_FILL_AS_DROPPED ? "as_dropped"
+        : OVERVIEW_FILL_ORDER == OVERVIEW_FILL_CENTER_FIRST ? "center_first" : "shuffled");
+    println("    - AUTO_FOCUS_ON_DROP: {}", AUTO_FOCUS_ON_DROP);
     println("    - PREVIEW_ENABLED: {}", PREVIEW_ENABLED);
     println("    - PREVIEW_NB_REGIONS: {}", PREVIEW_NB_REGIONS);
     println("    - PREVIEW_POINTS_PER_REGION: {}", PREVIEW_POINTS_PER_REGION);

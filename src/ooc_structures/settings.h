@@ -269,6 +269,19 @@ struct OocSimLodSettings {
     static inline uint32_t MAX_LOAD_ATTEMPTS;
     /// Stride of the overview sample when the LAZ chunk points can't be used
     static inline uint32_t OVERVIEW_FALLBACK_STRIDE;
+    /// Progressive overview: the chunk points are drawn as soon as they are read, from a buffer of at
+    /// most this many points (16 bytes each, device and pinned host memory); 0 = disabled (the
+    /// overview is drawn once every file was read, as before)
+    static inline uint32_t OVERVIEW_BUFFER_MAX_POINTS;
+    /// Order in which the files of a drop are read for the overview (toml: "as_dropped", "shuffled"
+    /// or "center_first"; also in the File Explorer window)
+    static constexpr uint32_t OVERVIEW_FILL_AS_DROPPED = 0;    // folder order (sorted paths)
+    static constexpr uint32_t OVERVIEW_FILL_SHUFFLED = 1;      // random: the whole area fills evenly
+    static constexpr uint32_t OVERVIEW_FILL_CENTER_FIRST = 2;  // from the centre of the drop outwards
+    static inline uint32_t OVERVIEW_FILL_ORDER;
+    /// Move the camera onto the dropped files (header bounds) as soon as they are dropped (initial value
+    /// of the File Explorer checkbox)
+    static inline bool AUTO_FOCUS_ON_DROP;
     /// Preview of the loaded batches not sent yet: regions (at most 32) of points each
     static inline bool PREVIEW_ENABLED;
     static inline uint32_t PREVIEW_NB_REGIONS;
