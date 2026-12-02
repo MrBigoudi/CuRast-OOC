@@ -131,6 +131,7 @@ void LoaderGpuVersion::init(){
     initOverview();
     autoFocusOnDrop = OocSimLodSettings::AUTO_FOCUS_ON_DROP;
     overviewFillOrder = OocSimLodSettings::OVERVIEW_FILL_ORDER;
+    loadBatchesDuringOverview = OocSimLodSettings::LOAD_BATCHES_DURING_OVERVIEW;
 
 	batchesQueue = std::deque<std::shared_ptr<PointBatch>>(OocSimLodSettings::BATCHES_LIST_SIZE, nullptr);
     batchesQueueMutexes = std::deque<std::mutex>(OocSimLodSettings::BATCHES_LIST_SIZE);
@@ -1451,6 +1452,12 @@ uint32_t LoaderGpuVersion::nbLoadingThreads(){
 	return std::clamp(nb_threads, 1u, 4096u);
 }
 
+uint32_t LoaderGpuVersion::nbLoadsDuringOverview(){
+	const uint32_t nb_loading = nbLoadingThreads();
+	const uint32_t requested = OocSimLodSettings::LOADING_THREADS_DURING_OVERVIEW;
+	return std::clamp(requested > 0 ? requested : nb_loading / 2, 1u, nb_loading);
+}
+
 namespace {
 
 /// Bounds the LASzip decoding of the loading workers: at most `nbLoadingThreads()' cores decode at
@@ -1478,7 +1485,8 @@ void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files)
 	// The overview (headers + one point per LAZ chunk of every file) is created with the full
 	// parallelism: every core. Only this step: the regular batches are then loaded by the
 	// `nbLoadingThreads()' loading workers, as before
-	const uint32_t nb_overview_threads = std::max(1u, std::thread::hardware_concurrency());
+	const uint32_t nb_cores = std::max(1u, std::thread::hardware_concurrency());
+	uint32_t nb_overview_threads = nb_cores;
 	auto for_each_file = [&](const std::vector<uint32_t>& order, auto func){
 		const uint32_t nb_threads = std::max(1u, std::min<uint32_t>(nb_overview_threads, static_cast<uint32_t>(order.size())));
 		std::atomic<uint32_t> next{0};
@@ -1547,6 +1555,27 @@ void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files)
 		});
 	}
 
+	// Regular batches during the overview (`loadBatchesDuringOverview'): each file gets its batches as
+	// soon as its chunk points are read (their bounds come from them), and the loading workers start
+	// on them while the other files are read. Not when the octree root is still unknown: a first drop
+	// without valid header bounds gets its root from its overview batches (the first batches
+	// inserted), so its regular batches wait for them, as before
+	bool is_root_known = has_header_bounds || nbOverviewsCreated.load() > 0;
+	if(!is_root_known){
+		std::lock_guard<std::mutex> lock(GpuVersion::initialAABBMtx);
+		is_root_known = GpuVersion::hasInitialAABB;
+	}
+	const bool loads_batches_during_overview = loadBatchesDuringOverview.load() && is_root_known;
+	if(loads_batches_during_overview){
+		// The overview reads with the cores the loading workers leave (see `nbLoadsDuringOverview')
+		nb_overview_threads = std::max(1u, nb_cores - std::min(nb_cores - 1, nbLoadsDuringOverview()));
+		nbOverviewsLoadingBatches++;
+	}
+	struct LoadingDuringOverviewGuard {
+		bool is_active = false;
+		~LoadingDuringOverviewGuard(){ if(is_active){ LoaderGpuVersion::nbOverviewsLoadingBatches--; } }
+	} loading_guard{loads_batches_during_overview};
+
 	// 2. Overview: the chunk points of every file, drawn as they are read (progressive overview), then
 	//    inserted in the octree before anything else once every file is read
 	std::vector<std::vector<CPoint>> samples(files.size());
@@ -1557,8 +1586,20 @@ void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files)
 	// Full parallelism: no decoding slot here (the slots only limit the loading workers)
 	for_each_file(overview_order, [&](uint32_t i){
 		samples[i] = loaderReadChunkPoints(*entries[i], strides[i], on_points);
+		if(loads_batches_during_overview){
+			loaderCreateFileBatches(*entries[i], samples[i], strides[i]);
+			// The summary of the pending batches (send-time hold back, cancellations) sees them now
+			std::lock_guard<std::mutex> lock(pendingSummaryMtx);
+			pendingSummaryIsValid = false;
+		}
 	});
+	// Every file is read: the loading workers get every decoding slot again
+	if(loading_guard.is_active){
+		loading_guard.is_active = false;
+		nbOverviewsLoadingBatches--;
+	}
 	const std::string overview_record = loaderCreateOverviewBatches(entries, samples);
+	if(!overview_record.empty()){ nbOverviewsCreated++; }
 	overviewEndDrop(drop_id, overview_record);
 
 	// Exact bounds of the drop, from its chunk points: the camera moves again if the header bounds
@@ -1582,9 +1623,11 @@ void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files)
 		}
 	}
 
-	// 3. The regular batches of every file
-	for(uint32_t i = 0; i < entries.size(); i++){
-		if(entries[i]){ loaderCreateFileBatches(*entries[i], samples[i], strides[i]); }
+	// 3. The regular batches of every file (already created during the overview otherwise)
+	if(!loads_batches_during_overview){
+		for(uint32_t i = 0; i < entries.size(); i++){
+			if(entries[i]){ loaderCreateFileBatches(*entries[i], samples[i], strides[i]); }
+		}
 	}
 }
 
@@ -1747,6 +1790,11 @@ bool LoaderGpuVersion::loadOneBatch(){
     {
         std::lock_guard<std::mutex> lock(pendingBatchesMtx);
         if(pendingBatches.empty()){ return false; }
+
+        // An overview is read while its batches are loaded (`LOAD_BATCHES_DURING_OVERVIEW'): fewer
+        // loads at once, the overview keeps most of the cores and of the disk (`nbLoadsInFlight' only
+        // grows under this lock: the limit is exact)
+        if(nbOverviewsLoadingBatches.load() > 0 && nbLoadsInFlight.load() >= nbLoadsDuringOverview()){ return false; }
 
         // Best batch overall (several workers may read the same file, up to `MAX_READERS_PER_FILE')
         const int64_t chosen = selectBestPending(camera, picked_priority);
@@ -2177,6 +2225,13 @@ void LoaderGpuVersion::filesRecordUi(){
                 "  As dropped: folder order (a tiled dataset fills tile after tile)\n"
                 "  Shuffled: random, the whole area fills evenly\n"
                 "  Center first: from the centre of the dropped area outwards");
+        }
+        bool load_batches_during_overview = loadBatchesDuringOverview.load();
+        if (ImGui::Checkbox("Load batches during overview", &load_batches_during_overview)) {
+            loadBatchesDuringOverview = load_batches_during_overview;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Load the files already read by the overview (the closest first) while it reads the others");
         }
         ImGui::Separator();
     }

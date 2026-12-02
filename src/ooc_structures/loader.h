@@ -476,4 +476,16 @@ struct LoaderGpuVersion {
     static inline LoaderAutoFocusState lastAutoFocus = {};
     static void requestFocus(const LoaderFocusRequest& request);
     static void applyFocusRequest();
+
+    /// Regular batches created during the overview (see `OocSimLodSettings::LOAD_BATCHES_DURING_OVERVIEW'):
+    /// each file gets its batches as soon as its chunk points are read (their bounds come from them),
+    /// and the loading workers pick them as usual (camera priority). Initial value from the settings,
+    /// changed in the File Explorer window; read once per drop
+    static inline std::atomic<bool> loadBatchesDuringOverview{true};
+    /// Drops whose overview is being read with their batches created meanwhile: while there is one, at
+    /// most `nbLoadsDuringOverview()' batches are loaded at once (`loadOneBatch')
+    static inline std::atomic<uint32_t> nbOverviewsLoadingBatches{0};
+    static uint32_t nbLoadsDuringOverview();
+    /// Drops whose overview batches were created (their first batches set the root of the octree)
+    static inline std::atomic<uint32_t> nbOverviewsCreated{0};
 };

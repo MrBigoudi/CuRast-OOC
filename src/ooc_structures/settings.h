@@ -282,6 +282,13 @@ struct OocSimLodSettings {
     /// Move the camera onto the dropped files (header bounds) as soon as they are dropped (initial value
     /// of the File Explorer checkbox)
     static inline bool AUTO_FOCUS_ON_DROP;
+    /// Create the regular batches of a file as soon as its chunk points are read, so that the loading
+    /// workers start on the files already read while the overview reads the others (initial value of
+    /// the File Explorer checkbox). Off: the regular batches are created once every file is read
+    static inline bool LOAD_BATCHES_DURING_OVERVIEW;
+    /// While such an overview is read, at most this many batches are loaded at once (the overview keeps
+    /// the other cores and most of the disk); 0 = automatic (half of the loading threads, at least 1)
+    static inline uint32_t LOADING_THREADS_DURING_OVERVIEW;
     /// Preview of the loaded batches not sent yet: regions (at most 32) of points each
     static inline bool PREVIEW_ENABLED;
     static inline uint32_t PREVIEW_NB_REGIONS;

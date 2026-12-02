@@ -342,6 +342,7 @@ OVERVIEW_FALLBACK_STRIDE = 50_000
 ### (16 bytes per point of device memory, as much pinned host memory; one point per LAZ chunk, so 2M
 ### points hold the overview of ~100 billion points). 0 = disabled
 ### With DERIVE_AUTOMATIC_PROPERTIES, reduced to take at most 2% of the usable memory
+# OVERVIEW_BUFFER_MAX_POINTS = 0
 OVERVIEW_BUFFER_MAX_POINTS = 2_000_000
 ### Order in which the files of a drop are read for the overview (also in the File Explorer window):
 ###   "as_dropped"   (folder order: a dataset tiled by name fills tile after tile)
@@ -350,6 +351,14 @@ OVERVIEW_BUFFER_MAX_POINTS = 2_000_000
 OVERVIEW_FILL_ORDER = "shuffled"
 ### Move the camera onto the dropped files as soon as their headers are read (also in the File Explorer window)
 AUTO_FOCUS_ON_DROP = true
+### Create the regular batches of a file as soon as its chunk points are read: the loading workers start on
+### the files already read (the closest first) while the overview reads the others (also in the File
+### Explorer window). false: the regular batches are created once every file of the drop is read
+### (always the case for a first drop whose headers have no valid bounds: the overview sets the root)
+LOAD_BATCHES_DURING_OVERVIEW = true
+### While such an overview is read, at most this many batches are loaded at once, and the overview reads
+### with the other cores; 0 = automatic (half of the loading threads, at least 1)
+LOADING_THREADS_DURING_OVERVIEW = 0
 
 ### Preview of the loaded batches not sent yet: PREVIEW_NB_REGIONS (at most 32) regions of
 ### PREVIEW_POINTS_PER_REGION points (16 bytes per point of device memory, as much pinned host memory)

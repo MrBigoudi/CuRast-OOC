@@ -243,6 +243,8 @@ void OocSimLodSettings::init_loader(){
         }
     }
     AUTO_FOCUS_ON_DROP = init_field<bool>("AUTO_FOCUS_ON_DROP", true);
+    LOAD_BATCHES_DURING_OVERVIEW = init_field<bool>("LOAD_BATCHES_DURING_OVERVIEW", true);
+    LOADING_THREADS_DURING_OVERVIEW = init_field<uint32_t>("LOADING_THREADS_DURING_OVERVIEW", 0);
     PREVIEW_ENABLED = init_field<bool>("PREVIEW_ENABLED", true);
     PREVIEW_NB_REGIONS = init_field<uint32_t>("PREVIEW_NB_REGIONS", 16);
     PREVIEW_POINTS_PER_REGION = init_field<uint32_t>("PREVIEW_POINTS_PER_REGION", 262'144);
@@ -835,6 +837,8 @@ void OocSimLodSettings::display(){
     println("    - OVERVIEW_FILL_ORDER: {}", OVERVIEW_FILL_ORDER == OVERVIEW_FILL_AS_DROPPED ? "as_dropped"
         : OVERVIEW_FILL_ORDER == OVERVIEW_FILL_CENTER_FIRST ? "center_first" : "shuffled");
     println("    - AUTO_FOCUS_ON_DROP: {}", AUTO_FOCUS_ON_DROP);
+    println("    - LOAD_BATCHES_DURING_OVERVIEW: {}", LOAD_BATCHES_DURING_OVERVIEW);
+    println("    - LOADING_THREADS_DURING_OVERVIEW: {}", LOADING_THREADS_DURING_OVERVIEW);
     println("    - PREVIEW_ENABLED: {}", PREVIEW_ENABLED);
     println("    - PREVIEW_NB_REGIONS: {}", PREVIEW_NB_REGIONS);
     println("    - PREVIEW_POINTS_PER_REGION: {}", PREVIEW_POINTS_PER_REGION);
