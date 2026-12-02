@@ -611,8 +611,10 @@ struct GpuVersion {
         static void initAllocators(CuRast* editor, CUcontext* context, CUstream* stream);
 
 
+        /// `fill_word' >= 0: every 32-bit word of the pool memory is set to it (the occupancy pools hold
+        /// empty maps / zero bricks, see `COccupancyMap')
         template<typename T>
-        static CAllocatorPool<T>* allocAllocator(uint32_t size, AllocatorId type){
+        static CAllocatorPool<T>* allocAllocator(uint32_t size, AllocatorId type, int64_t fill_word = -1){
             uint64_t real_size = 0;
 
             CUdeviceptr allocator_ptr = 0;
@@ -628,6 +630,9 @@ struct GpuVersion {
             totalAllocatedMemory += real_size;
             CURuntime::assertCudaSuccess(cuMemAlloc(&pool_ptr, real_size));
             pointers.push_back(pool_ptr);
+            if(fill_word >= 0){
+                CURuntime::assertCudaSuccess(cuMemsetD32(pool_ptr, static_cast<uint32_t>(fill_word), real_size / sizeof(uint32_t)));
+            }
 
             CUdeviceptr stack_ptr = 0;
             real_size = (uint64_t)size * sizeof(uint32_t);

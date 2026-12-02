@@ -86,16 +86,23 @@ __device__ void addNewVoxel(
     const glm::vec3& position,
     uint32_t color
 ){
-    // Sample voxel occupancy grid at this location
+    // No occupancy (its pool was empty): no voxels, flagged incomplete when it was created
+    if(!new_parent->occupancy){return;}
+
+    // Sample voxel occupancy at this location
     CPoint point = {};
     point.position = position;
     point.color = color;
     COccupancyGrid::GridIndex index = COccupancyGrid::getCellIndices(parent_aabb, point);
-    bool is_cell_occupied = new_parent->occupancy->markCellAsFilled(index);
+    const COccupancyResult occupancy = occupancyTestAndSet(new_parent->occupancy, index.grid);
+    if(occupancy == OccupancyAlreadySet){return;}
+    if(occupancy == OccupancyNotRecorded){
+        // No brick left: the voxel is dropped, the children are drawn instead
+        globalVariables.setFlagSync(new_parent->aabb_index, CFlagHasIncompleteVoxels);
+        return;
+    }
 
-    // Fill up voxels chunks
-    // The occupancy grid will be erased later anyways so don't bother filling it here
-    if(is_cell_occupied){return;}
+    // Fill up voxels chunks (the occupancy is kept: it is the occupancy of the new parent)
 
     // Add voxel to voxels chunk list
     if(!new_parent->voxels){new_parent->voxels = globalAllocator.newVoxelChunk();}
@@ -181,13 +188,13 @@ void kernel_bottom_up_update_part_2_instancing(){
         CAABB new_parent_aabb = globalVariables.relationshipMap[cur_child->aabb_index].aabb;
 		new_parent_aabb.extend(node_position);
         
-        // Create the occupancy
+        // Create the occupancy: empty (pool invariant), filled below by the voxels of the child and kept
+        // (the dense grid used to be cleared afterwards by `kernel_fill_new_grids', which forgot these
+        // cells). None left: no voxels for the new parent, flagged incomplete
 		new_parent->occupancy = globalAllocator.newOccupancyGrid();
-        uint32_t grid_index = globalVariables.nbGridsToInit;
-        globalVariables.nbGridsToInit++;
-        globalVariables.gridsToInit[grid_index] = new_parent;
-        // A new grid: cleared, nothing to refill (the slot may hold the exchanged index of a former load)
-        globalVariables.gridsToInitExchangedIndex[grid_index] = -1;
+        if(!new_parent->occupancy){
+            globalVariables.setFlagSync(parent_aabb_index, CFlagHasIncompleteVoxels);
+        }
 
         new_parent->flagAsUpdated();
         cur_child->flagAsUpdated();

@@ -159,20 +159,25 @@ void kernel_simlod_load_part_2_rebuilding_nodes(){
         loaded_node->points_last_stored = nb_points;
         loaded_node->voxels_last_stored = nb_voxels;
 
-        // Allocate the occupancy grid
+        // Allocate the occupancy (rebuilt from the cells of its voxels by `kernel_fill_new_grids'); none
+        // left: the node goes without, its voxels are flagged incomplete (its children are drawn)
         if(nb_voxels > 0){
             loaded_node->occupancy = globalAllocator.newOccupancyGrid();
-            uint32_t grid_index = __nv_atomic_fetch_add(&globalVariables.nbGridsToInit, 1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-            
+            if(loaded_node->occupancy){
+                uint32_t grid_index = __nv_atomic_fetch_add(&globalVariables.nbGridsToInit, 1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
+
 #ifdef ASSERT_ENABLED
-            if(grid_index >= globalVariables.maxNbGridsToInit){
-                printf("ERROR: failed to rebuild a new node for `%d'; can't recreate more grids\n", aabb_index);
-                customAssert();
-            }
+                if(grid_index >= globalVariables.maxNbGridsToInit){
+                    printf("ERROR: failed to rebuild a new node for `%d'; can't recreate more grids\n", aabb_index);
+                    customAssert();
+                }
 #endif
 
-            globalVariables.gridsToInit[grid_index] = loaded_node;
-            globalVariables.gridsToInitExchangedIndex[grid_index] = exchanged_index;
+                globalVariables.gridsToInit[grid_index] = loaded_node;
+                globalVariables.gridsToInitExchangedIndex[grid_index] = exchanged_index;
+            } else {
+                globalVariables.setFlagSync(aabb_index, CFlagHasIncompleteVoxels);
+            }
         }
 
  
@@ -516,13 +521,13 @@ void kernel_simlod_count_split_part_1_5_prefix_sum_1(){
         CIdAABB spilling_node_id = spilling_node->aabb_index;
         uint32_t spilling_node_children = spilling_node->children_ids;
 
-        // Rebuild the occupancy
+        // The node becomes inner: an empty occupancy (pool invariant, nothing to clear), filled by the
+        // voxel sampling of its points. None left: no voxels for it, flagged incomplete
         if(!spilling_node->occupancy){
             spilling_node->occupancy = globalAllocator.newOccupancyGrid();
-            uint32_t grid_index = __nv_atomic_fetch_add(&globalVariables.nbGridsToInit, 1,
-                __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-            globalVariables.gridsToInit[grid_index] = spilling_node;
-            globalVariables.gridsToInitExchangedIndex[grid_index] = -1;
+            if(!spilling_node->occupancy){
+                globalVariables.setFlagSync(spilling_node->aabb_index, CFlagHasIncompleteVoxels);
+            }
         }
         
         // Create the needed children
@@ -692,8 +697,6 @@ void sampleVoxel(const CPoint& point){
     }
 
     while(true){
-        if(!cur_node->occupancy){return;}
-
         // Find next child
         const CAABB aabb = globalVariables.relationshipMap[cur_node->aabb_index].aabb;
         
@@ -706,44 +709,46 @@ void sampleVoxel(const CPoint& point){
 
         CNodePosition child_position = aabb.getNextChildIndex(point.position);
         COctreeNode* next_child = cur_node->children[child_position];
-        if(!next_child){return;}
+        if(!next_child){return;}   // a leaf for this point: no voxel
 
-        // Sample voxel occupancy grid at this location if the node is inner for this point
+        // An inner node without occupancy (its pool was empty, flagged incomplete) is skipped, the
+        // nodes below still sample their voxels
+        if(!cur_node->occupancy){
+            cur_node = next_child;
+            continue;
+        }
+
+        // Sample voxel occupancy at this location (the node is inner for this point)
         COccupancyGrid::GridIndex grid_index = COccupancyGrid::getCellIndices(aabb, point);
-        uint32_t* values = cur_node->occupancy->values;
-        uint32_t bitmask = 1 << grid_index.bit;
-        uint32_t old_nonatomic = values[grid_index.word];
-        if((old_nonatomic & bitmask) == 0){
+        const COccupancyResult occupancy = occupancyTestAndSet(cur_node->occupancy, grid_index.grid);
+        if(occupancy == OccupancyNotRecorded){
+            // No brick left: the voxel is dropped, its children are drawn instead
+            globalVariables.setFlagSync(cur_node->aabb_index, CFlagHasIncompleteVoxels);
+        } else if(occupancy == OccupancyNewlySet){
+            // Avoid uncoalsced atomic
+            uint64_t nodeptr = uint64_t(cur_node);
+            auto warp = cg::coalesced_threads();
+            auto group = warp_compat::labeled_partition(warp, nodeptr);
 
-            uint32_t old_value = __nv_atomic_fetch_or(&values[grid_index.word], bitmask, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-            bool is_cell_occupied = (old_value & bitmask);
-            
-            if(!is_cell_occupied){
-                // Avoid uncoalsced atomic
-                uint64_t nodeptr = uint64_t(cur_node);
-                auto warp = cg::coalesced_threads();
-                auto group = warp_compat::labeled_partition(warp, nodeptr);
-
-                uint32_t backlog_base = 0;
-                if(group.thread_rank() == 0){
-                    __nv_atomic_add(&cur_node->voxels_counter, group.num_threads(), __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-                    
-                    backlog_base = __nv_atomic_fetch_add(&globalVariables.nbBacklogVoxels, group.num_threads(), __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-                    if(backlog_base + group.num_threads() > globalVariables.maxNbBacklogVoxels){
-                        printf("ERROR: Max nb backlog buffer reached\n");
-                        customAssert();
-                    }
+            uint32_t backlog_base = 0;
+            if(group.thread_rank() == 0){
+                __nv_atomic_add(&cur_node->voxels_counter, group.num_threads(), __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
+                
+                backlog_base = __nv_atomic_fetch_add(&globalVariables.nbBacklogVoxels, group.num_threads(), __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
+                if(backlog_base + group.num_threads() > globalVariables.maxNbBacklogVoxels){
+                    printf("ERROR: Max nb backlog buffer reached\n");
+                    customAssert();
                 }
-
-                // Create corresponding voxel using this point (its cell; the position is the cell centre)
-                const CVoxel new_voxel(grid_index.grid, point.color);
-
-                backlog_base = group.shfl(backlog_base, 0);
-                uint32_t backlog_index = backlog_base + group.thread_rank();
-
-                globalVariables.backlogVoxels[backlog_index] = new_voxel;
-                globalVariables.backlogVoxelsNodes[backlog_index] = cur_node->cur_id;
             }
+
+            // Create corresponding voxel using this point (its cell; the position is the cell centre)
+            const CVoxel new_voxel(grid_index.grid, point.color);
+
+            backlog_base = group.shfl(backlog_base, 0);
+            uint32_t backlog_index = backlog_base + group.thread_rank();
+
+            globalVariables.backlogVoxels[backlog_index] = new_voxel;
+            globalVariables.backlogVoxelsNodes[backlog_index] = cur_node->cur_id;
         }
 
         cur_node = next_child;

@@ -32,6 +32,7 @@ namespace std {
 #include "./GpuVersionInterface.h"
 #include "./GpuVersionAllocator.h"
 #include "./GpuVersionGlobals.h"
+#include "./occupancy.cuh"
 
 using glm::vec2;
 using glm::vec3;

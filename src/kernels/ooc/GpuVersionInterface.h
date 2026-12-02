@@ -255,10 +255,10 @@ struct CPoint {
 	}
 };
 
+/// Cell coordinates of the occupancy grid of a node (GRID_SIZE_PER_DIMENSION^3 cells over its box)
+/// Only the helpers: the occupancy itself is a brick map (`COccupancyMap'), there is no dense grid
 struct COccupancyGrid {
-	uint32_t values[OocSimLodSettings::GRID_SIZE / 32] = {0};
-
-	/// Store a pair (word_index, bit_index)
+	/// Store a pair (word_index, bit_index) of the dense layout, and the cell
 	struct GridIndex {
 		uint32_t word;
 		uint32_t bit;
@@ -289,14 +289,6 @@ struct COccupancyGrid {
 		return GridIndex(word_index, bit_index, glm::uvec3(grid_x, grid_y, grid_z));
 	}
 
-#ifdef __CUDACC__
-	/// Return true if the cell was already flagged
-	__device__ __forceinline__ bool markCellAsFilled(const GridIndex& index){
-		uint32_t old_value = __nv_atomic_fetch_or(&values[index.word], (1u << index.bit), __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-		return (old_value & (1u << index.bit));
-	}
-#endif // __CUDACC__
-
 	__device__ __forceinline__ static glm::vec3 getCellCentroid(const CAABB& aabb, const GridIndex& index){
 		return getCellCentroid(aabb, index.grid);
 	}
@@ -311,6 +303,46 @@ struct COccupancyGrid {
 		return GridIndex(index >> 5u, index & 31u, cell);
 	}
 };
+
+/// Occupancy of an inner node: which cells of its grid (GRID_SIZE_PER_DIMENSION^3) hold a voxel. A
+/// two-level brick map instead of a dense bit grid (256 KB per inner node whatever its content):
+///  - the grid is split into bricks of OCCUPANCY_BRICK_DIM^3 cells (8^3: 512 bits = 64 bytes)
+///  - every inner node has a top table (`COccupancyMap', 16^3 = 4096 slots x 4 bytes = 16 KB) indexed
+///    by the brick coordinates (cell >> 3): each slot holds the index of its brick in the global brick
+///    pool (`CMemoryAllocator::bricksAllocator'), or OCCUPANCY_EMPTY_SLOT
+///  - a brick is only allocated when a first cell of it is set: memory follows the occupied cells
+///    (a surface crossing a node takes ~300-500 bricks: ~35-50 KB with the table), at most 16 KB +
+///    4096 bricks (272 KB) for a node full of noise
+/// A cell is found with arithmetic and two loads (slot, then the word of the brick): no list, no
+/// search, no hashing. Invariants: a table in its pool has every slot empty, a brick in its pool is
+/// all zero (both are cleaned when they are given back, see `occupancyReleaseBricks')
+constexpr uint32_t OCCUPANCY_BRICK_DIM = 8;
+constexpr uint32_t OCCUPANCY_BRICK_WORDS = OCCUPANCY_BRICK_DIM * OCCUPANCY_BRICK_DIM * OCCUPANCY_BRICK_DIM / 32;
+constexpr uint32_t OCCUPANCY_MAP_DIM = OocSimLodSettings::GRID_SIZE_PER_DIMENSION / OCCUPANCY_BRICK_DIM;
+constexpr uint32_t OCCUPANCY_MAP_SLOTS = OCCUPANCY_MAP_DIM * OCCUPANCY_MAP_DIM * OCCUPANCY_MAP_DIM;
+constexpr uint32_t OCCUPANCY_EMPTY_SLOT = 0xFFFFFFFFu;
+
+struct COccupancyBrick {
+	/// Bit (x & 7) + 8 * ((y & 7) + 8 * (z & 7)): a word holds one z-layer, 8 cells in x by 4 in y
+	uint32_t words[OCCUPANCY_BRICK_WORDS];
+};
+
+struct COccupancyMap {
+	uint32_t slots[OCCUPANCY_MAP_SLOTS];
+
+	/// Slot of the brick holding a cell
+	__device__ __forceinline__ static uint32_t slotOf(const glm::uvec3& cell){
+		return (cell.x >> 3) + OCCUPANCY_MAP_DIM * ((cell.y >> 3) + OCCUPANCY_MAP_DIM * (cell.z >> 3));
+	}
+	/// Bit of a cell in its brick
+	__device__ __forceinline__ static uint32_t bitOf(const glm::uvec3& cell){
+		return (cell.x & 7u) + OCCUPANCY_BRICK_DIM * ((cell.y & 7u) + OCCUPANCY_BRICK_DIM * (cell.z & 7u));
+	}
+};
+
+static_assert(OocSimLodSettings::GRID_SIZE_PER_DIMENSION % OCCUPANCY_BRICK_DIM == 0, "The grid is made of whole bricks");
+static_assert(sizeof(COccupancyBrick) == 64, "A brick is 8^3 bits");
+static_assert(sizeof(COccupancyMap) == OCCUPANCY_MAP_SLOTS * sizeof(uint32_t), "A map is its slots");
 
 /// A voxel: an occupied cell of the occupancy grid of an inner node, with the color of the first point
 /// that fell into it. Its position is the centre of its cell, so it only stores the cell coordinates
@@ -550,7 +582,9 @@ struct COctreeNode {
 	COctreeNode* children[8] = {nullptr};
 	CPointChunk* points = nullptr;
 	CVoxelChunk* voxels = nullptr;
-	COccupancyGrid* occupancy = nullptr;
+	/// Occupancy of an inner node (brick map, see `COccupancyMap'); nullptr for a leaf, or for an inner
+	/// node that could not get a table (pool empty: its voxels are then flagged incomplete)
+	COccupancyMap* occupancy = nullptr;
 	CIdAABB aabb_index = CINVALID_ID;
 
 	uint32_t points_counter = 0;
@@ -782,7 +816,18 @@ struct CGlobalVariables {
 	bool isDoneStoring = true;
 	bool isDoneIterating = true;
 
-	/// Occupancy grids to clear / refill (at most `maxNbGridsToInit': the grid pool, `NB_ALLOCABLE_GRIDS')
+	/// Occupancy bricks lost by a race (two warps installing the same slot at once: the loser's brick,
+	/// still zero, is kept here and given back to the pool by `kernel_occupancy_flush_returned', a
+	/// kernel of its own: a pool is never pushed to while it is popped from)
+	uint32_t* occupancyReturnedBricks = nullptr;
+	uint32_t nbOccupancyReturnedBricks = 0;
+	uint32_t maxNbOccupancyReturnedBricks = 0;
+	/// Diagnostics: bricks the returned list could not hold (leaked), cells not recorded (pool empty)
+	uint32_t nbOccupancyBricksLeaked = 0;
+	uint32_t nbOccupancyCellsDropped = 0;
+
+	/// Occupancy maps to refill from the voxels of loaded nodes (at most `maxNbGridsToInit': the map
+	/// pool, `NB_ALLOCABLE_GRIDS'); a new map is already empty (pool invariant), nothing to clear
 	uint32_t maxNbGridsToInit = 0;
 	uint32_t nbGridsToInit = 0;
 	COctreeNode** gridsToInit = nullptr;

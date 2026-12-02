@@ -304,6 +304,12 @@ void kernel_prepare_store_part_1_filling_buffers(){
             }
 
             __syncthreads(); // Needed to sync before deletion
+            // Occupancy bricks back to their pool, zeroed, by the whole block (no brick is popped in
+            // this kernel); thread 0 then gives the emptied map back with the node
+            if(node->occupancy){
+                occupancyReleaseBricks(node->occupancy, thread_id, nb_threads_per_block);
+            }
+            __syncthreads();
             if(thread_id == 0){
                 // UI values
                 __nv_atomic_add(&globalVariables.nbStoredNodesThisUpdate, 1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
@@ -518,6 +524,26 @@ void kernel_prepare_store_part_4_updating_levels(){
         __nv_atomic_add(&globalVariables.nbTotalUpdates, 1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
     }
 }
+
+/// Give the occupancy bricks lost by an installation race back to their pool (see occupancy.cuh). Launched
+/// alone, before the eviction pass: no brick is popped meanwhile. One block
+extern "C" __global__
+void kernel_occupancy_flush_returned(){
+    auto block = cg::this_thread_block();
+    const uint32_t thread_id = block.thread_rank();
+    const uint32_t nb_threads = block.num_threads();
+    const uint32_t nb_returned = min(globalVariables.nbOccupancyReturnedBricks, globalVariables.maxNbOccupancyReturnedBricks);
+    for(uint32_t i = thread_id; i < nb_returned; i += nb_threads){
+        // Never written: still zero, as the pool wants it
+        globalAllocator.bricksAllocator->deallocate(occupancyBrick(globalVariables.occupancyReturnedBricks[i]));
+    }
+    __syncthreads();
+    if(thread_id == 0){
+        globalVariables.nbOccupancyReturnedBricks = 0;
+    }
+}
+
+
 
 /// Run on floor("NB SMs" * "Max threads per SM" / "Max threads per block") blocks of size "Max threads per block"
 extern "C" __global__

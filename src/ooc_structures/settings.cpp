@@ -157,6 +157,7 @@ void OocSimLodSettings::init_octree_properties(){
     LRU_CPU_CACHE_SIZE = init_field<uint32_t>("LRU_CPU_CACHE_SIZE", 2048);
     NB_ALLOCABLE_CHUNKS = init_field<uint32_t>("NB_ALLOCABLE_CHUNKS", 32'000);
     NB_ALLOCABLE_GRIDS = init_field<uint32_t>("NB_ALLOCABLE_GRIDS", 2048);
+    NB_ALLOCABLE_OCCUPANCY_BRICKS = init_field<uint32_t>("NB_ALLOCABLE_OCCUPANCY_BRICKS", 1'048'576);
     NB_ALLOCABLE_NODES = init_field<uint32_t>("NB_ALLOCABLE_NODES", 2048);
 }
 
@@ -188,7 +189,8 @@ void OocSimLodSettings::init_automatic_sizing(){
     SPILLING_POINTS_PER_UPDATE_POINT = init_field<double>("SPILLING_POINTS_PER_UPDATE_POINT", 1.5);
     BACKLOG_VOXELS_PER_UPDATE_POINT = init_field<double>("BACKLOG_VOXELS_PER_UPDATE_POINT", 1.0);
     CHUNKS_FILL_RATIO = init_field<double>("CHUNKS_FILL_RATIO", 0.75);
-    GRIDS_PER_RESIDENT_NODE = init_field<double>("GRIDS_PER_RESIDENT_NODE", 0.6);
+    GRIDS_PER_RESIDENT_NODE = init_field<double>("GRIDS_PER_RESIDENT_NODE", 1.0);
+    OCCUPANCY_BRICKS_PER_RESIDENT_NODE = init_field<double>("OCCUPANCY_BRICKS_PER_RESIDENT_NODE", 256.0);
     INNER_NODES_FRACTION = init_field<double>("INNER_NODES_FRACTION", 0.3);
     NODES_PER_RESIDENT_NODE = init_field<double>("NODES_PER_RESIDENT_NODE", 4.0);
     TRANSIENT_NODES_PER_UPDATE_LEAF = init_field<double>("TRANSIENT_NODES_PER_UPDATE_LEAF", 6.0);
@@ -371,8 +373,10 @@ void OocSimLodSettings::init_default(){
     // ===================================================================================================
     // Chunk: the chunk + its free stack slot + its entry in `allocatedChunks'
     const double chunk_bytes = sizeof(CChunk) + sizeof(uint32_t) + sizeof(CChunk*);
-    // Occupancy grid: the grid + its free stack slot + `gridsToInit' + `gridsToInitExchangedIndex'
-    const double grid_bytes = sizeof(COccupancyGrid) + sizeof(uint32_t) + sizeof(COctreeNode*) + sizeof(uint32_t);
+    // Occupancy map (top table of the brick map): the map + its free stack slot + `gridsToInit' +
+    // `gridsToInitExchangedIndex'; occupancy brick: the brick + its free stack slot
+    const double grid_bytes = sizeof(COccupancyMap) + sizeof(uint32_t) + sizeof(COctreeNode*) + sizeof(uint32_t);
+    const double brick_bytes = sizeof(COccupancyBrick) + sizeof(uint32_t);
     // Resident node slot: the node + its free stack slot, and the buffers indexed by resident node:
     // `packedNodes', `allocationPlans', `temporaryIdBuffer2', `spillingNodes' (maxNbSpillingNodes is
     // min(spilling points, resident nodes)) and the extra spilling chunk per spilling node
@@ -430,7 +434,8 @@ void OocSimLodSettings::init_default(){
         + DEVICE_MEMORY_RESERVE_FRACTION * DEVICE_TOTAL_MEMORY
         + (IS_USING_NN ? NN_MEMORY_RESERVE_MB * MB : 0.0)
         + sizeof(CGlobalVariables) + sizeof(CMemoryAllocator)
-        + sizeof(CAllocatorPool<CChunk>) + sizeof(CAllocatorPool<COccupancyGrid>) + sizeof(CAllocatorPool<COctreeNode>);
+        + sizeof(CAllocatorPool<CChunk>) + sizeof(CAllocatorPool<COccupancyMap>) + sizeof(CAllocatorPool<COccupancyBrick>)
+        + sizeof(CAllocatorPool<COctreeNode>) + 65'536.0 * sizeof(uint32_t);   // + occupancy bricks returned by races
     const double usable = std::max(0.0, DEVICE_AVAILABLE_MEMORY - reserve);
 
     // ===================================================================================================
@@ -555,10 +560,15 @@ void OocSimLodSettings::init_default(){
     //    chunks of a leaf: INNER_NODES_FRACTION = 0.3 of the resident nodes are counted as inner
     //    nodes, the low end of the 25-60% above (counting fewer inner nodes than there are is the safe
     //    side: they are the cheap ones)
-    //  - occupancy grids: one per inner node. Inner nodes are ~25-35% of the nodes for surfaces (4
-    //    children each), more for sparse or linear data, and the cache keeps the ancestors first.
-    //    GRIDS_PER_RESIDENT_NODE = 0.6. The old automatic value (2 x L = 8192 grids, 2 GB) was 4 times
-    //    more than the inner nodes of L + T nodes can need, while a grid costs as much as 16 chunks
+    //  - occupancy: one brick map per inner node (see `COccupancyMap'), a 16 KB top table and 64-byte
+    //    bricks from a shared pool, only where cells are occupied. Inner nodes are ~25-35% of the nodes
+    //    for surfaces (4 children each), more for sparse or linear data, and the cache keeps the
+    //    ancestors first: a table is cheap (1/16 of the former 256 KB dense grid), so there is one per
+    //    resident node, GRIDS_PER_RESIDENT_NODE = 1.0, and the table pool can't run out first. A surface
+    //    crossing an inner node takes ~300-500 bricks: OCCUPANCY_BRICKS_PER_RESIDENT_NODE = 256 (16 KB
+    //    per resident node, ~500 bricks per inner node at 50% inner nodes). The former dense grids took
+    //    0.6 x 256 KB = 154 KB per resident node, the maps take 32 KB. If the bricks run out anyway,
+    //    the cells are not recorded and the nodes flagged incomplete (their children are drawn): no error
     //  - node slots: NODES_PER_RESIDENT_NODE = 4. A node slot costs ~1/70 of a chunk, so the node
     //    pool is made too large to ever be the first one to run out
     //
@@ -575,6 +585,7 @@ void OocSimLodSettings::init_default(){
         * ((1.0 - inner_fraction) * leaf_chunks + inner_fraction * leaf_voxel_chunks) + 1.0;
     const double resident_node_bytes = chunks_per_resident_node * chunk_bytes
         + GRIDS_PER_RESIDENT_NODE * grid_bytes
+        + OCCUPANCY_BRICKS_PER_RESIDENT_NODE * brick_bytes
         + NODES_PER_RESIDENT_NODE * node_bytes
         + 2.0 * sizeof(CIdAABB);   // updates cache (x 2 for its prefix scan), per cached node
 
@@ -625,8 +636,10 @@ void OocSimLodSettings::init_default(){
     const double resident_nodes = double(lru + transient);
     NB_ALLOCABLE_CHUNKS = toU32(roundUp(resident_nodes * chunks_per_resident_node, 1024));
     NB_ALLOCABLE_GRIDS = toU32(roundUp(resident_nodes * GRIDS_PER_RESIDENT_NODE, 64));
+    NB_ALLOCABLE_OCCUPANCY_BRICKS = toU32(roundUp(resident_nodes * OCCUPANCY_BRICKS_PER_RESIDENT_NODE, 1024));
     NB_ALLOCABLE_NODES = toU32(roundUp(resident_nodes * NODES_PER_RESIDENT_NODE, 256));
     const double pools_memory = NB_ALLOCABLE_CHUNKS * chunk_bytes + NB_ALLOCABLE_GRIDS * grid_bytes
+        + double(NB_ALLOCABLE_OCCUPANCY_BRICKS) * brick_bytes
         + NB_ALLOCABLE_NODES * node_bytes + 2.0 * LRU_UPDATES_CACHE_SIZE * sizeof(CIdAABB);
 
     // ===================================================================================================
@@ -665,7 +678,7 @@ void OocSimLodSettings::init_default(){
         "    - loader preview      {}\n"
         "    - loader overview     {}  ({} points)\n"
         "    - octree update       {}  ({} batches, {} spilling points, {} backlog voxels)\n"
-        "    - pools               {}  (cache {} + transient {} nodes: {} chunks, {} grids, {} nodes)\n"
+        "    - pools               {}  (cache {} + transient {} nodes: {} chunks, {} occupancy maps + {} bricks, {} nodes)\n"
         "    planned {} | left for the reserve {}\n"
         "    host: pinned cache {} ({} nodes), pinned rendering staging {}, visibility RAM cache {}",
         is_simulated ? format("    SIMULATED {} GB card\n", SIMULATED_DEVICE_MEMORY_GB) : std::string(),
@@ -676,7 +689,7 @@ void OocSimLodSettings::init_default(){
         mb(preview_memory),
         mb(overview_memory), OVERVIEW_BUFFER_MAX_POINTS,
         mb(update_memory), MAX_BATCHES_PER_OCTREE_UPDATE, MAX_NB_SPILLING_POINTS, MAX_NB_BACKLOG_VOXELS,
-        mb(pools_memory), LRU_UPDATES_CACHE_SIZE, transient, NB_ALLOCABLE_CHUNKS, NB_ALLOCABLE_GRIDS, NB_ALLOCABLE_NODES,
+        mb(pools_memory), LRU_UPDATES_CACHE_SIZE, transient, NB_ALLOCABLE_CHUNKS, NB_ALLOCABLE_GRIDS, NB_ALLOCABLE_OCCUPANCY_BRICKS, NB_ALLOCABLE_NODES,
         mb(planned), mb(DEVICE_AVAILABLE_MEMORY - planned),
         mb(host_cache_memory), LRU_CPU_CACHE_SIZE, mb(host_staging_memory), mb(double(VIS_RAM_CACHE_MAX_BYTES))
     );
@@ -762,6 +775,7 @@ void OocSimLodSettings::display(){
     println("    - LRU_CPU_CACHE_SIZE: {}", LRU_CPU_CACHE_SIZE);
     println("    - NB_ALLOCABLE_CHUNKS: {}", NB_ALLOCABLE_CHUNKS);
     println("    - NB_ALLOCABLE_GRIDS: {}", NB_ALLOCABLE_GRIDS);
+    println("    - NB_ALLOCABLE_OCCUPANCY_BRICKS: {}", NB_ALLOCABLE_OCCUPANCY_BRICKS);
     println("    - NB_ALLOCABLE_NODES: {}", NB_ALLOCABLE_NODES);
 
     println("");
@@ -790,6 +804,7 @@ void OocSimLodSettings::display(){
     println("    - BACKLOG_VOXELS_PER_UPDATE_POINT: {}", BACKLOG_VOXELS_PER_UPDATE_POINT);
     println("    - CHUNKS_FILL_RATIO: {}", CHUNKS_FILL_RATIO);
     println("    - GRIDS_PER_RESIDENT_NODE: {}", GRIDS_PER_RESIDENT_NODE);
+    println("    - OCCUPANCY_BRICKS_PER_RESIDENT_NODE: {}", OCCUPANCY_BRICKS_PER_RESIDENT_NODE);
     println("    - INNER_NODES_FRACTION: {}", INNER_NODES_FRACTION);
     println("    - NODES_PER_RESIDENT_NODE: {}", NODES_PER_RESIDENT_NODE);
     println("    - TRANSIENT_NODES_PER_UPDATE_LEAF: {}", TRANSIENT_NODES_PER_UPDATE_LEAF);

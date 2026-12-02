@@ -7,6 +7,7 @@ enum AllocatorId {
     ChunkAllocator,
     OccupancyGridAllocator,
     OctreeNodeAllocator,
+    OccupancyBrickAllocator,
 };
 
 
@@ -43,7 +44,24 @@ struct CAllocatorPool {
                 case OctreeNodeAllocator:
                     printf("ERROR: can't allocate more `OctreeNode' elements\n");
                     customAssert();
+                case OccupancyBrickAllocator:
+                    printf("ERROR: can't allocate more `OccupancyBrick' elements\n");
+                    customAssert();
             }
+        }
+        uint32_t idx = free_stack[stack_pos - 1];
+        __nv_atomic_add(&nb_allocated_elements, 1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
+        return &allocated_memory[idx];
+    }
+
+    /// Pop from the stack, or nullptr when it is empty (no error: the caller degrades). Like
+    /// `allocate', never in the same kernel as `deallocate' (the stack is not safe for both at once):
+    /// a failed pop gives its decrement back, so concurrent pops never take the same element
+    __device__ T* tryAllocate() {
+        uint32_t stack_pos = __nv_atomic_fetch_sub(&free_top, 1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
+        if(stack_pos == 0 || stack_pos > CAPACITY) {
+            __nv_atomic_add(&free_top, 1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
+            return nullptr;
         }
         uint32_t idx = free_stack[stack_pos - 1];
         __nv_atomic_add(&nb_allocated_elements, 1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
@@ -66,8 +84,10 @@ struct CAllocatorPool {
 struct CMemoryAllocator {
     /// The chunk allocator: point chunks and voxel chunks share it (see `CChunk')
     CAllocatorPool<CChunk>* chunksAllocator = nullptr;
-    /// The Occupancy grid allocator
-    CAllocatorPool<COccupancyGrid>* gridsAllocator = nullptr;
+    /// The occupancy map allocator (one 16 KB top table per inner node, see `COccupancyMap')
+    CAllocatorPool<COccupancyMap>* gridsAllocator = nullptr;
+    /// The occupancy bricks (64 bytes each), shared by every map
+    CAllocatorPool<COccupancyBrick>* bricksAllocator = nullptr;
     /// The Node allocator
     CAllocatorPool<COctreeNode>* nodesAllocator = nullptr;
 
@@ -144,19 +164,22 @@ struct CMemoryAllocator {
     ////////////////////////// GRIDS ///////////////////////////
     ////////////////////////////////////////////////////////////
     
-    /// Allocate a new occupancy grid
-    __device__ COccupancyGrid* newOccupancyGrid(bool will_update_metrics = true){
+    /// A new occupancy map (every slot empty: pool invariant), or nullptr when the pool is empty: the
+    /// caller leaves the node without occupancy and flags its voxels incomplete (no error)
+    __device__ COccupancyMap* newOccupancyGrid(bool will_update_metrics = true){
+        COccupancyMap* map = gridsAllocator->tryAllocate();
         // UI values
-        if(will_update_metrics){
+        if(map && will_update_metrics){
             __nv_atomic_add(&globalVariables.nbNewGridsThisUpdate, 1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
             __nv_atomic_add(&globalVariables.nbTotalNewGrids, 1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
             __nv_atomic_add(&globalVariables.currentNbGrids, 1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
         }
-        return gridsAllocator->allocate();
+        return map;
     }
 
-    /// Deallocate an occupancy grid
-    __device__ void delOccupancyGrid(COccupancyGrid* grid, bool will_update_metrics = true){
+    /// Give an occupancy map back to its pool. Its bricks must have been released first (every slot
+    /// empty, see `occupancyReleaseBricks'): the pool only holds empty maps
+    __device__ void delOccupancyGrid(COccupancyMap* grid, bool will_update_metrics = true){
         if(!grid){return;}
 
         // UI values

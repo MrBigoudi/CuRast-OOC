@@ -290,7 +290,7 @@ void kernel_fill_new_grids(){
     for(uint32_t node_id = block_id; node_id < globalVariables.nbGridsToInit; node_id += nb_blocks){
         COctreeNode* node = globalVariables.gridsToInit[node_id];
         uint32_t exchanged_index = globalVariables.gridsToInitExchangedIndex[node_id];
-        COccupancyGrid* occupancy = node->occupancy;
+        COccupancyMap* occupancy = node->occupancy;
         
 #ifdef ASSERT_ENABLED
         if(!occupancy){
@@ -299,19 +299,22 @@ void kernel_fill_new_grids(){
         }
 #endif
 
-        uint32_t grid_size = OocSimLodSettings::GRID_SIZE / 32;
-        for(uint32_t i=thread_id; i<grid_size; i+=nb_threads_per_block){
-            occupancy->values[i] = 0;
-        }
-
-        // Refill the grid on need, from the cells of the voxels the host sent (at most a slot of them)
+        // A new map is empty (pool invariant): nothing to clear. Refill it from the cells of the
+        // voxels the host sent (at most a slot of them)
         if(exchanged_index != -1){
             const CVoxel* loaded_voxels = globalVariables.exchangedLoadedVoxels[exchanged_index];
             const uint32_t nb_voxels = min(node->voxels_last_stored,
                 globalVariables.maxNbVoxelsChunksPerExchangedNode * OocSimLodSettings::NB_VOXELS_PER_CHUNK);
+            bool has_dropped = false;
             for(uint32_t index_id = thread_id; index_id < nb_voxels; index_id += nb_threads_per_block){
-                const COccupancyGrid::GridIndex cell = loaded_voxels[index_id].getGridIndex();
-                __nv_atomic_fetch_or(&occupancy->values[cell.word], (1u << cell.bit), __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_BLOCK);
+                if(occupancyTestAndSet(occupancy, loaded_voxels[index_id].getCell()) == OccupancyNotRecorded){
+                    has_dropped = true;
+                }
+            }
+            // No brick left for some cells: a later point may add a second voxel in such a cell, the
+            // node is flagged incomplete (its children are drawn)
+            if(has_dropped){
+                globalVariables.setFlagSync(node->aabb_index, CFlagHasIncompleteVoxels);
             }
         }
     }

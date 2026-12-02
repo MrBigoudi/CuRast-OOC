@@ -134,6 +134,11 @@ void GpuVersion::initConstraints(CuRast* editor, CUcontext* context) {
     // (`packedNodes', allocation plans, ...) or by grid to initialise only need their capacity
     hostStaging.maxNbResidentNodes = OocSimLodSettings::NB_ALLOCABLE_NODES;
     hostStaging.maxNbGridsToInit = OocSimLodSettings::NB_ALLOCABLE_GRIDS;
+    // Bricks lost by installation races, given back before each eviction pass (a race needs two warps
+    // installing the same brick at the same instant: a few per update at most)
+    hostStaging.maxNbOccupancyReturnedBricks = 65'536;
+    hostStaging.occupancyReturnedBricks = alloc<uint32_t>(hostStaging.maxNbOccupancyReturnedBricks);
+    hostStaging.nbOccupancyReturnedBricks = 0;
 
     hostStaging.maxNbNodesExchanged = OocSimLodSettings::MAX_NB_NODES_TO_EXCHANGE;
     // The host keeps at most MAX_POINTS_PER_LEAF voxels per node (`storeNodes', `attach'): more
@@ -406,8 +411,12 @@ void GpuVersion::initAllocators(CuRast* editor, CUcontext* context, CUstream* st
     hostStaging.chunksAllocator = allocAllocator<CChunk>(
         OocSimLodSettings::NB_ALLOCABLE_CHUNKS, AllocatorId::ChunkAllocator
     );
-    hostStaging.gridsAllocator = allocAllocator<COccupancyGrid>(
-        OocSimLodSettings::NB_ALLOCABLE_GRIDS, AllocatorId::OccupancyGridAllocator
+    // Occupancy brick maps (see `COccupancyMap'): the maps start with every slot empty, the bricks at 0
+    hostStaging.gridsAllocator = allocAllocator<COccupancyMap>(
+        OocSimLodSettings::NB_ALLOCABLE_GRIDS, AllocatorId::OccupancyGridAllocator, OCCUPANCY_EMPTY_SLOT
+    );
+    hostStaging.bricksAllocator = allocAllocator<COccupancyBrick>(
+        OocSimLodSettings::NB_ALLOCABLE_OCCUPANCY_BRICKS, AllocatorId::OccupancyBrickAllocator, 0
     );
     hostStaging.nodesAllocator = allocAllocator<COctreeNode>(
         OocSimLodSettings::NB_ALLOCABLE_NODES, AllocatorId::OctreeNodeAllocator
@@ -1071,6 +1080,9 @@ void GpuVersion::octreeUpdateCacheUpdate(CuRast* editor, CUcontext* context){
         *(bool*)isDoneStoring = true;
         COPY_TO_GPU(isDoneStoring, isDoneStoring, bool);
 
+        // The occupancy bricks lost by installation races go back to their pool first (alone: the
+        // eviction below pushes bricks too, nothing pops them until the next update)
+        prog->launch("kernel_occupancy_flush_returned", {}, OptionalLaunchSettings{.gridsize = 1, .blocksize = 256});
         prog->launch("kernel_prepare_store_part_0_check_stored", {}, launch_settings);
         prog->launch("kernel_prepare_store_part_1_filling_buffers", {}, launch_settings);
         prog->launch("kernel_prepare_store_part_2_resetting_children", {}, launch_settings);

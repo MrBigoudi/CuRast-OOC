@@ -129,8 +129,11 @@ struct OocSimLodSettings {
 
     /// The maximum number of chunks allowed in memory
     static inline uint32_t NB_ALLOCABLE_CHUNKS;
-    /// The maximum number of occupancy grids allowed in memory
+    /// The maximum number of occupancy maps allowed in memory (one 16 KB top table per inner node, see
+    /// `COccupancyMap')
     static inline uint32_t NB_ALLOCABLE_GRIDS;
+    /// The occupancy bricks (64 bytes, 8^3 cells each) shared by all the maps
+    static inline uint32_t NB_ALLOCABLE_OCCUPANCY_BRICKS;
     /// The maximum number of nodes allowed in memory
     static inline uint32_t NB_ALLOCABLE_NODES;
 
@@ -189,6 +192,8 @@ struct OocSimLodSettings {
     /// MAX_POINTS_PER_LEAF), occupancy grids per resident node, node slots per resident node
     static inline double CHUNKS_FILL_RATIO;
     static inline double GRIDS_PER_RESIDENT_NODE;
+    /// Occupancy bricks per resident node (a surface crossing an inner node takes ~300-500 bricks)
+    static inline double OCCUPANCY_BRICKS_PER_RESIDENT_NODE;
     /// Share of the resident nodes counted as inner nodes (holding voxels, half the chunks of a leaf)
     static inline double INNER_NODES_FRACTION;
     static inline double NODES_PER_RESIDENT_NODE;
