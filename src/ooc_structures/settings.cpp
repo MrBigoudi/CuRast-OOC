@@ -124,7 +124,8 @@ void OocSimLodSettings::init_ui_params(){
     MIN_PIXEL_SPAN_AT_STARTUP = init_field<float>("MIN_PIXEL_SPAN_AT_STARTUP", 64.);
     CuRastSettings::minPixelSpan = MIN_PIXEL_SPAN_AT_STARTUP;
     USE_VOXELS_DEBUG_COLOR_AT_STARTUP = init_field<bool>("USE_VOXELS_DEBUG_COLOR_AT_STARTUP", false);
-    CuRastSettings::voxelsDebugColor = USE_VOXELS_DEBUG_COLOR_AT_STARTUP;
+    // Color mode at startup: the voxel debug colors, or the colors (see `CColorMode')
+    CuRastSettings::colorMode = USE_VOXELS_DEBUG_COLOR_AT_STARTUP ? int(ColorModeVoxelDebug) : int(ColorModeOriginal);
     USE_AUTO_FREE_OLD_OCTREE_ON_GPU_AT_STARTUP = init_field<bool>("USE_AUTO_FREE_OLD_OCTREE_ON_GPU_AT_STARTUP", true);
     CuRastSettings::autoFreeOldOctreeMemoryOnGPU = USE_AUTO_FREE_OLD_OCTREE_ON_GPU_AT_STARTUP;
     // The toml entry is `DISPLAY_VISIBLE_NODES_AABB_AT_STARTUP' (it used to be read under another
@@ -247,6 +248,7 @@ void OocSimLodSettings::init_loader(){
     AUTO_FOCUS_ON_DROP = init_field<bool>("AUTO_FOCUS_ON_DROP", true);
     LOAD_BATCHES_DURING_OVERVIEW = init_field<bool>("LOAD_BATCHES_DURING_OVERVIEW", true);
     LOADING_THREADS_DURING_OVERVIEW = init_field<uint32_t>("LOADING_THREADS_DURING_OVERVIEW", 0);
+    LOAD_RATE_WINDOW_SECONDS = std::max(0.1, init_field<double>("LOAD_RATE_WINDOW_SECONDS", 5.0));
     PREVIEW_ENABLED = init_field<bool>("PREVIEW_ENABLED", true);
     PREVIEW_NB_REGIONS = init_field<uint32_t>("PREVIEW_NB_REGIONS", 16);
     PREVIEW_POINTS_PER_REGION = init_field<uint32_t>("PREVIEW_POINTS_PER_REGION", 262'144);
@@ -390,7 +392,9 @@ void OocSimLodSettings::init_default(){
     // Rendering budget element: the two published buffers (double buffering) + the retained copies of
     // the evicted nodes (a fraction of the budgets, see `EVICTION_RETAIN_BUDGET_FRACTION'; packed
     // points): 34 bytes per point, 18 per voxel
-    const double rendered_point_bytes = 2.0 * point_bytes + EVICTION_RETAIN_BUDGET_FRACTION * packed_point_bytes;
+    // (+ the tiles of the node of every rendered point, see below: per node / per level colors)
+    const double rendered_point_bytes = 2.0 * point_bytes + EVICTION_RETAIN_BUDGET_FRACTION * packed_point_bytes
+        + 2.0 * sizeof(uint32_t) / double(RENDERED_VOXELS_TILE_SIZE);
     const double rendered_voxel_bytes = (2.0 + EVICTION_RETAIN_BUDGET_FRACTION) * voxel_bytes;
     // Node of the rendered voxels: one segment per node drawn (at most one per node id, at most one
     // per voxel) and one tile entry per RENDERED_VOXELS_TILE_SIZE voxels, double buffered
@@ -485,8 +489,10 @@ void OocSimLodSettings::init_default(){
         std::clamp<uint64_t>(derived_ids, MIN_AUTOMATIC_NODE_IDS, MAX_AUTOMATIC_NODE_IDS)
     ));
     const double node_ids_memory = MAX_NB_NODES * node_id_bytes;
-    // The segments of the rendered voxels (see 3.) are bounded by the node ids as well
+    // The segments of the rendered voxels and points (see 3.) are bounded by the node ids as well
     rendering_memory += rendered_voxel_segment_bytes * std::max(1.0, std::min(double(MAX_NB_NODES), rendered_voxels));
+    const double rendered_points = double(MAX_NB_RENDERED_POINTS) + MAX_NB_RENDERED_LARGE_POINTS;
+    rendering_memory += rendered_voxel_segment_bytes * std::max(1.0, std::min(double(MAX_NB_NODES), rendered_points));
 
     // ===================================================================================================
     // 5. Exchange (MAX_NB_NODES_TO_EXCHANGE): the toml value, reduced to EXCHANGE_MEMORY_FRACTION
@@ -854,6 +860,7 @@ void OocSimLodSettings::display(){
     println("    - AUTO_FOCUS_ON_DROP: {}", AUTO_FOCUS_ON_DROP);
     println("    - LOAD_BATCHES_DURING_OVERVIEW: {}", LOAD_BATCHES_DURING_OVERVIEW);
     println("    - LOADING_THREADS_DURING_OVERVIEW: {}", LOADING_THREADS_DURING_OVERVIEW);
+    println("    - LOAD_RATE_WINDOW_SECONDS: {}", LOAD_RATE_WINDOW_SECONDS);
     println("    - PREVIEW_ENABLED: {}", PREVIEW_ENABLED);
     println("    - PREVIEW_NB_REGIONS: {}", PREVIEW_NB_REGIONS);
     println("    - PREVIEW_POINTS_PER_REGION: {}", PREVIEW_POINTS_PER_REGION);

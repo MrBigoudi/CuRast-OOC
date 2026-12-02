@@ -206,6 +206,19 @@ struct GpuVersionUI {
 
 
 
+/// Rendering budgets in use (`GpuVersion::renderingBudgets'), changed on demand from the toolbar (main
+/// thread only, like the visibility update that reads them in `assign_quotas'). Each one is at most
+/// its allocated capacity (`OocSimLodSettings::MAX_NB_RENDERED_*', the size of the host rendering
+/// buffers): lowering a budget never frees memory, raising it never goes above what was allocated
+/// (at namespace scope: a static member of a nested type can't use its default member initializers
+/// inside the enclosing class)
+struct GpuRenderingBudgets {
+    uint32_t points = 0;         // points of the cut nodes       (<= MAX_NB_RENDERED_POINTS)
+    uint32_t large_points = 0;   // points of the large nodes     (<= MAX_NB_RENDERED_LARGE_POINTS)
+    uint32_t voxels = 0;         // voxels of the cut nodes       (<= MAX_NB_RENDERED_VOXELS)
+    uint32_t side_voxels = 0;    // out-of-view fallback voxels   (<= MAX_NB_RENDERED_SIDE_VOXELS)
+};
+
 struct GpuVersion {
 	static inline CudaModularProgram* prog = nullptr;
     static inline CGlobalVariables hostStaging = {};
@@ -403,6 +416,10 @@ struct GpuVersion {
     static inline CVoxelSegment* visStagingVoxelSegments = nullptr;
     static inline uint32_t* visStagingVoxelTiles = nullptr;
     static inline uint32_t* visStagingNbVoxelSegments = nullptr;
+    /// Same for the points (`CGlobalVariables::renderedPointSegments', per node / per level colors)
+    static inline CVoxelSegment* visStagingPointSegments = nullptr;
+    static inline uint32_t* visStagingPointTiles = nullptr;
+    static inline uint32_t* visStagingNbPointSegments = nullptr;
 
     /// True between the copy of a new visibility content and its publication to the device
     static inline bool isVisibilityPublishPending = false;
@@ -510,6 +527,13 @@ struct GpuVersion {
 
     static inline CRenderTarget renderingTarget = {};
     static inline CRenderingSettings renderingSettings = {};
+
+    /// Rendering budgets in use, changed on demand from the toolbar (see `GpuRenderingBudgets')
+    /// Initialised to the capacities by `initConstraints'; a change shows from the next visibility update
+    using RenderingBudgets = GpuRenderingBudgets;
+    static inline RenderingBudgets renderingBudgets = {};
+    /// The budgets above, each clamped to its capacity
+    static RenderingBudgets clampedRenderingBudgets();
 
     static inline void* nbRenderedPoints = nullptr;
     static inline void* nbRenderedVoxels = nullptr;

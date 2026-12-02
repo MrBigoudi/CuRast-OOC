@@ -8,7 +8,9 @@ struct CuRastSettings{
 	static inline int32_t debugLodToRender = -1;
 	static inline int32_t voxelsPointsPerAxis = 1;
 	static inline float minPixelSpan = 64.;
-	static inline bool voxelsDebugColor = false;
+	// Point / voxel colors (`CColorMode' in kernels/ooc/GpuVersionInterface.h): 0 colors, 1 voxel
+	// debug colors, 2 one color per octree node, 3 one color per octree level
+	static inline int colorMode = 0;
 	static inline bool freeOldOctreeMemoryOnGPU = false;
 	static inline bool autoFreeOldOctreeMemoryOnGPU = true;
 	static inline bool storeOctree = false;

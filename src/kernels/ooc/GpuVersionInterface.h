@@ -870,6 +870,17 @@ struct CGlobalVariables {
 	CVoxelSegment* renderedVoxelSegments2 = nullptr;
 	uint32_t* renderedVoxelTiles = nullptr;      // ceil(maxNbRenderedVoxels / RENDERED_VOXELS_TILE_SIZE)
 	uint32_t* renderedVoxelTiles2 = nullptr;
+	/// Node of every rendered point, same layout as the voxels (the host packs the points of a node
+	/// contiguously too): only read by the "per node" / "per level" color modes, a point holds its
+	/// world position already. Same tile size (`RENDERED_VOXELS_TILE_SIZE')
+	uint32_t maxNbRenderedPointSegments = 0;     // min(maxNbConcurrentNodes, maxNbRenderedPoints)
+	uint32_t nbRenderedPointSegments = 0;
+	uint32_t nbRenderedPointSegments2 = 0;
+	uint32_t paddingRenderedPointSegments = 0;   // keeps the members below at the same alignment
+	CVoxelSegment* renderedPointSegments = nullptr;
+	CVoxelSegment* renderedPointSegments2 = nullptr;
+	uint32_t* renderedPointTiles = nullptr;      // ceil(maxNbRenderedPoints / RENDERED_VOXELS_TILE_SIZE)
+	uint32_t* renderedPointTiles2 = nullptr;
 
 	uint32_t totalNbNodesForVisibility = 0;
 	uint32_t nbNodesExchangedVisPoints = 0;
@@ -1076,9 +1087,19 @@ enum SentBatchState {
 };
 
 
+/// Colors of the drawn points and voxels (`CRenderingSettings::color_mode', toolbar radio buttons:
+/// one mode at a time)
+enum CColorMode : uint32_t {
+	ColorModeOriginal = 0,     // the colors of the points / voxels
+	ColorModeVoxelDebug = 1,   // debug colors: voxels by level, points by source (cache, pending, preview)
+	ColorModeNode = 2,         // one color per octree node (hash of its id)
+	ColorModeLevel = 3,        // one color per octree level
+	ColorModeCount = 4
+};
+
 struct CRenderingSettings {
 	int32_t debug_lod_to_render = -1;
-	bool use_voxels_debug_color = false;
+	uint32_t color_mode = ColorModeOriginal;   // `CColorMode'
 	uint32_t min_pixel_span = 0;
 	uint32_t voxels_nb_points_per_axis = 0;
 	bool use_multiscale = false;

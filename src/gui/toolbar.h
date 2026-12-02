@@ -143,8 +143,6 @@ void CuRast::makeToolbar(){
 				startSection("Dev");
 
 				ImGui::Checkbox("Bounding boxes", &CuRastSettings::showBoundingBoxes);
-				ImGui::SameLine();
-				ImGui::Checkbox("Use voxel debug color", &CuRastSettings::voxelsDebugColor);
 				#if CURAST_WITH_NEURAL
 				if(OocSimLodSettings::IS_USING_NN){
 					// --- Neural hole filling: on/off + model picker (one model in memory at a time) ---
@@ -200,156 +198,48 @@ void CuRast::makeToolbar(){
 				}
 				#endif
 
-				// ImGui::Checkbox("Auto-free GPU memory", &CuRastSettings::autoFreeOldOctreeMemoryOnGPU);
-				// ImGui::SameLine();
-				// ImGui::BeginDisabled(CuRastSettings::autoFreeOldOctreeMemoryOnGPU);
-				// 	ImGui::Checkbox("Manual-free GPU memory", &CuRastSettings::freeOldOctreeMemoryOnGPU);
-				// ImGui::EndDisabled();
-				// ImGui::SameLine();
-				// ImGui::Checkbox("Get real GPU memory usage", &CuRastSettings::getGpuMemoryUsage);
+				{ // Rendering budgets, changed on demand (see `GpuVersion::renderingBudgets')
+					// Shown in millions; a budget never goes above the capacity allocated at startup
+					// (the size of the host rendering buffers), the next visibility update uses it
+					auto budgetSlider = [&](const char* label, uint32_t& value, uint32_t capacity, const char* tooltip){
+						float millions = float(std::min(value, capacity)) / 1'000'000.0f;
+						const float max_millions = float(capacity) / 1'000'000.0f;
+						ImGui::SetNextItemWidth(150.0f);
+						ImGui::BeginDisabled(capacity == 0);
+						if(ImGui::SliderFloat(label, &millions, 0.0f, max_millions, "%.2f M", ImGuiSliderFlags_AlwaysClamp)){
+							// (the end of the slider is exactly the capacity, whatever the float rounding)
+							const double requested = (millions >= max_millions) ? double(capacity) : std::round(double(millions) * 1'000'000.0);
+							value = static_cast<uint32_t>(std::clamp(requested, 0.0, double(capacity)));
+						}
+						ImGui::EndDisabled();
+						if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
+							ImGui::SetTooltip("%s\nIn use: %u, capacity: %u (allocated at startup)", tooltip, std::min(value, capacity), capacity);
+						}
+					};
 
-				// ImGui::SetNextItemWidth(200.0f);
-				// ImGui::SliderInt("Max batches per update", &CuRastSettings::maxBatchesPerUpdate, 1, 64);
-				// ImGui::SameLine();
-				// ImGui::SetNextItemWidth(200.0f);
-				// ImGui::SliderInt("Max batch size", &CuRastSettings::maxBatchSize, 10'000, 1'000'000'000);
+					GpuVersion::RenderingBudgets& budgets = GpuVersion::renderingBudgets;
+					budgetSlider("Cut points##budget", budgets.points, OocSimLodSettings::MAX_NB_RENDERED_POINTS,
+						"Points budget of the nodes of the cut (drawn from the host rendering buffers)");
+					ImGui::SameLine();
+					budgetSlider("Large points##budget", budgets.large_points, OocSimLodSettings::MAX_NB_RENDERED_LARGE_POINTS,
+						"Points budget of the large nodes (above the cut)");
 
-				// ImGui::Checkbox("Store octree on disk", &CuRastSettings::storeOctree);
-				// ImGui::SameLine();
-				// ImGui::Checkbox("Load octree from disk", &CuRastSettings::loadOctree);
-
-				// ImGui::BeginDisabled(!CuRastSettings::showBoundingBoxes);
-				// 	ImGui::Checkbox("Show visible nodes", &CuRastSettings::showVisibleNodes);
-				// 	ImGui::SameLine();
-				// 	ImGui::Checkbox("Freeze visible nodes", &CuRastSettings::freezeVisibleNodes);
-				// ImGui::EndDisabled();
-				// ImGui::BeginDisabled(true);
-				// 	ImGui::Checkbox("Use unified memory", &CuRastSettings::useUnifiedMemory);
-				// ImGui::EndDisabled();
-
-				// ImGui::Checkbox("Frustum culling", &CuRastSettings::enableFrustumCulling);
-				// ImGui::SameLine();
-				// ImGui::Checkbox("freeze frustum", &CuRastSettings::freezeFrustum);
-
-				// ImGui::SameLine();
-				ImGui::SetNextItemWidth(200.0f);
-				// ImGui::SliderFloat("threshold", &CuRastSettings::threshold, 0.0f, 1.0f);
-				ImGui::SliderInt("Points per voxel axis", &CuRastSettings::voxelsPointsPerAxis, 1, 64);
-				ImGui::SameLine();
-				ImGui::SetNextItemWidth(200.0f);
-				ImGui::SliderInt("LOD to render", &CuRastSettings::debugLodToRender, -1, 20);
-
-				ImGui::SetNextItemWidth(200.0f);
-				ImGui::SliderInt("First screenshot LOD", &CuRastSettings::firstScreenshotValue, 0, 19);
-				ImGui::SameLine();
-				ImGui::SetNextItemWidth(200.0f);
-				ImGui::SliderInt("Last screenshot LOD", &CuRastSettings::lastScreenshotValue, CuRastSettings::firstScreenshotValue+1, 20);
-
-				ImGui::Checkbox("Try to center target", &CuRastSettings::tryToCenterTarget);
-				ImGui::SameLine();
-				ImGui::SetNextItemWidth(200.0f);
-				ImGui::SliderFloat("Diagonal factor", &CuRastSettings::tryToCenterTargetDiagonal, 0.01f, 1.f);
-				ImGui::SameLine();
-				ImGui::Checkbox("Take screenshots", &CuRastSettings::bruteForceRendering);
-				// ImGui::SetNextItemWidth(200.0f);
-				// ImGui::SliderFloat("Min pixel span", &CuRastSettings::minPixelSpan, 32.0f, 1024.0f);
-				// ImGui::SameLine();
-				// ImGui::Checkbox("Disable Instancing", &CuRastSettings::disableInstancing);
-
-				// ImGui::Checkbox("Enable Picking", &CuRastSettings::enableObjectPicking);
-				
-				// ImGui::SameLine();
-				// string strMeasure;
-				// if(CuRastSettings::measurementCountdown >= 0){
-				// 	strMeasure = format("Measure 60 frames ({:2})", CuRastSettings::measurementCountdown);
-				// }else{
-				// 	strMeasure = "Measure 60 frames";
-				// }
-				// if(ImGui::Button(strMeasure.c_str())){
-				// 	CuRastSettings::measurementCountdown = 60;
-				// }
-
-
+					budgetSlider("Cut voxels##budget", budgets.voxels, OocSimLodSettings::MAX_NB_RENDERED_VOXELS,
+						"Voxels budget of the nodes of the cut");
+					ImGui::SameLine();
+					budgetSlider("Side voxels##budget", budgets.side_voxels, OocSimLodSettings::MAX_NB_RENDERED_SIDE_VOXELS,
+						"Voxels budget of the out-of-view fallback (voxels of the large nodes in the octants outside the view)");
+					ImGui::SameLine();
+					if(ImGui::Button("Max##budget")){
+						budgets.points = OocSimLodSettings::MAX_NB_RENDERED_POINTS;
+						budgets.large_points = OocSimLodSettings::MAX_NB_RENDERED_LARGE_POINTS;
+						budgets.voxels = OocSimLodSettings::MAX_NB_RENDERED_VOXELS;
+						budgets.side_voxels = OocSimLodSettings::MAX_NB_RENDERED_SIDE_VOXELS;
+					}
+					if(ImGui::IsItemHovered()){ ImGui::SetTooltip("Set every budget back to its capacity"); }
+				}
 				endSection();
 
-			}
-
-			{ // MISC
-				ImGui::TableSetColumnIndex(2);
-
-				startSection("Misc");
-
-				if(ImGui::Button("Copy Camera")){
-
-					auto pos = Runtime::controls->getPosition();
-					auto target = Runtime::controls->target;
-
-					stringstream ss;
-					ss << format("// position: {}, {}, {} \n", pos.x, pos.y, pos.z);
-					ss << format("Runtime::controls->yaw    = {:.3f};\n", Runtime::controls->yaw);
-					ss << format("Runtime::controls->pitch  = {:.3f};\n", Runtime::controls->pitch);
-					ss << format("Runtime::controls->radius = {:.3f};\n", Runtime::controls->radius);
-					ss << format("Runtime::controls->target = {{ {:.3f}, {:.3f}, {:.3f}}};\n", target.x, target.y, target.z);
-
-					string str = ss.str();
-
-					glfwSetClipboardString(nullptr, str.c_str());
-				}
-
-				ImGui::SameLine();
-				if(ImGui::Button("Screenshot")){
-					CuRastSettings::requestScreenshot = make_shared<string>("");
-				}
-				
-				ImGui::Text("Rasterizer CUDA: ");
-				static int mode = CuRastSettings::rasterizer;
-
-				ImGui::SameLine();
-				ImGui::RadioButton("Visbuffer[indexed]##rasterizer", &mode, RASTERIZER_VISBUFFER_INDEXED); 
-				ImGui::SameLine();
-				ImGui::RadioButton("Visbuffer[instanced]##rasterizer", &mode, RASTERIZER_VISBUFFER_INSTANCED); 
-
-				#ifdef USE_VULKAN_SHARED_MEMORY
-					ImGui::Text("Rasterizer Vulkan: ");
-
-					// The Vulkan mesh shaders sample textures through VK_NVX_image_view_handle
-					ImGui::BeginDisabled(!VKRenderer::supportsImageViewHandleNVX);
-
-					ImGui::SameLine();
-					ImGui::RadioButton("Indexed Draw##rasterizer", &mode, RASTERIZER_VULKAN_INDEXED_DRAW); 
-					// if(ImGui::IsItemHovered())ImGui::SetTooltip("Vulkan Forward Indexed Draw");
-
-					ImGui::SameLine();
-					ImGui::RadioButton("Index-Pulling##rasterizer", &mode, RASTERIZER_VULKAN_INDEXPULLING_INSTANCED); 
-					// if(ImGui::IsItemHovered())ImGui::SetTooltip("Vulkan VisibilityBuffer IndexPulling");
-
-					ImGui::SameLine();
-					ImGui::RadioButton("Visbuffer##rasterizer", &mode, RASTERIZER_VULKAN_INDEXPULLING_VISBUFFER); 
-					// if(ImGui::IsItemHovered())ImGui::SetTooltip("Vulkan VisibilityBuffer IndexPulling");
-
-					ImGui::EndDisabled();
-				#else 
-					ImGui::BeginDisabled(true);
-					ImGui::Text("Rasterizer Vulkan: Disabled. Compile with USE_VULKAN_SHARED_MEMORY");
-					ImGui::EndDisabled();
-					// if(ImGui::IsItemHovered())ImGui::SetTooltip("Requires enabling USE_VULKAN_SHARED_MEMORY in CuRastSettings.h");
-
-					// ImGui::BeginDisabled(true);
-
-					// ImGui::SameLine();
-					// ImGui::RadioButton("FORWARD##rasterizer", &mode, RASTERIZER_VULKAN_INDEXED_DRAW);
-
-					// ImGui::SameLine();
-					// ImGui::RadioButton("VISBUFFER##rasterizer", &mode, RASTERIZER_VULKAN_INDEXPULLING_VISBUFFER); 
-
-					// ImGui::EndDisabled();
-				#endif
-
-
-				CuRastSettings::rasterizer = mode;
-
-				// ImGui::SameLine();
-				endSection();
 			}
 
 			{ // Appearance
@@ -357,33 +247,21 @@ void CuRast::makeToolbar(){
 
 				startSection("Appearance");
 
+				// Point / voxel colors: one mode at a time (see `CColorMode')
 				ImGui::Text("Attribute: ");
 				ImGui::SameLine();
-				ImGui::RadioButton("None##displayAttribute", (int*)&CuRastSettings::displayAttribute, (int)DisplayAttribute::NONE); 
+				ImGui::RadioButton("Color##colorMode", &CuRastSettings::colorMode, int(ColorModeOriginal));
+				if(ImGui::IsItemHovered()) ImGui::SetTooltip("Colors of the points and of the voxels");
 				ImGui::SameLine();
-				ImGui::RadioButton("Texture##displayAttribute", (int*)&CuRastSettings::displayAttribute, (int)DisplayAttribute::TEXTURE); 
+				ImGui::RadioButton("Voxel debug##colorMode", &CuRastSettings::colorMode, int(ColorModeVoxelDebug));
+				if(ImGui::IsItemHovered()) ImGui::SetTooltip("Debug colors of the voxels and of the points, per source");
 				ImGui::SameLine();
-				ImGui::RadioButton("VertexColor##displayAttribute", (int*)&CuRastSettings::displayAttribute, (int)DisplayAttribute::VERTEX_COLORS); 
+				ImGui::RadioButton("Node##colorMode", &CuRastSettings::colorMode, int(ColorModeNode));
+				if(ImGui::IsItemHovered()) ImGui::SetTooltip("One color per octree node (points and voxels)\nGrey: points not in the octree yet (overview, loaded batches)");
 				ImGui::SameLine();
-				ImGui::RadioButton("UV##displayAttribute", (int*)&CuRastSettings::displayAttribute, (int)DisplayAttribute::UV); 
-				ImGui::SameLine();
-				ImGui::RadioButton("Normal##displayAttribute", (int*)&CuRastSettings::displayAttribute, (int)DisplayAttribute::NORMAL); 
-				ImGui::SameLine();
-				ImGui::RadioButton("triangleID##displayAttribute", (int*)&CuRastSettings::displayAttribute, (int)DisplayAttribute::TRIANGLE_ID); 
-				ImGui::SameLine();
-				ImGui::RadioButton("meshID##displayAttribute", (int*)&CuRastSettings::displayAttribute, (int)DisplayAttribute::MESH_ID); 
-				ImGui::SameLine();
-				ImGui::RadioButton("Stage##displayAttribute", (int*)&CuRastSettings::displayAttribute, (int)DisplayAttribute::STAGE); 
+				ImGui::RadioButton("Level##colorMode", &CuRastSettings::colorMode, int(ColorModeLevel));
+				if(ImGui::IsItemHovered()) ImGui::SetTooltip("One color per octree level (points and voxels)\nGrey: points not in the octree yet (overview, loaded batches)");
 
-				ImGui::Checkbox("EDL", &CuRastSettings::enableEDL);
-				ImGui::SameLine();
-				ImGui::Checkbox("SSAO", &CuRastSettings::enableSSAO);
-				ImGui::SameLine();
-				ImGui::Checkbox("Diffuse", &CuRastSettings::enableDiffuseLighting);
-				ImGui::SameLine();
-				ImGui::Checkbox("Wireframe", &CuRastSettings::showWireframe);
-				
-				ImGui::SameLine();
 				ImGui::Text("Background:");
 				ImGui::SameLine();
 				static int bg = 1;
@@ -396,81 +274,6 @@ void CuRast::makeToolbar(){
 				if(bg == 2) CuRastSettings::background = {1.0f, 1.0f, 1.0f, 1.0f};
 				if(bg == 3) CuRastSettings::background = {0.0f, 0.0f, 0.0f, 1.0f};
 				
-				
-				ImGui::Text("Supersampling: ");
-				if(ImGui::IsItemHovered()) ImGui::SetTooltip("Number of samples per pixel. Increases framebuffer sizes accordingly.");
-				ImGui::SameLine();
-				ImGui::RadioButton("No##supersampling", (int*)&CuRastSettings::supersamplingFactor, 1);
-				ImGui::SameLine();
-				ImGui::RadioButton("2x2##supersampling", (int*)&CuRastSettings::supersamplingFactor, 2);
-				ImGui::SameLine();
-				ImGui::RadioButton("4x4##supersampling", (int*)&CuRastSettings::supersamplingFactor, 4);
-				
-				endSection();
-			}
-
-			{ // Actions
-				ImGui::TableSetColumnIndex(2);
-
-				startSection("Actions");
-
-				if(ImGui::Button("Flip YZ")){
-					mat4 flip = mat4(
-						1.000,  0.000, 0.000, 0.000,
-						0.000,  0.000, 1.000, 0.000,
-						0.000,  1.000, 0.000, 0.000,
-						0.000,  0.000, 0.000, 1.000);
-					editor->scene.world->transform = flip * editor->scene.world->transform;
-				}
-
-				ImGui::SameLine();
-				if(ImGui::Button("Mirror X")){
-					mat4 flip = mat4(
-					   -1.000,  0.000, 0.000, 0.000,
-						0.000,  1.000, 0.000, 0.000,
-						0.000,  0.000, 1.000, 0.000,
-						0.000,  0.000, 0.000, 1.000);
-					editor->scene.world->transform = flip * editor->scene.world->transform;
-				}
-
-				if(ImGui::Button("Flip XY")){
-					mat4 flip = mat4(
-						0.000,  1.000, 0.000, 0.000,
-						1.000,  0.000, 0.000, 0.000,
-						0.000,  0.000, 1.000, 0.000,
-						0.000,  0.000, 0.000, 1.000);
-					editor->scene.world->transform = flip * editor->scene.world->transform;
-				}
-				ImGui::SameLine();
-				if(ImGui::Button("Mirror Y")){
-					mat4 flip = mat4(
-					    1.000,  0.000, 0.000, 0.000,
-						0.000, -1.000, 0.000, 0.000,
-						0.000,  0.000, 1.000, 0.000,
-						0.000,  0.000, 0.000, 1.000);
-					editor->scene.world->transform = flip * editor->scene.world->transform;
-				}
-				
-
-				if(ImGui::Button("Flip XZ")){
-					mat4 flip = mat4(
-						0.000,  0.000, 1.000, 0.000,
-						0.000,  1.000, 0.000, 0.000,
-						1.000,  0.000, 0.000, 0.000,
-						0.000,  0.000, 0.000, 1.000);
-					editor->scene.world->transform = flip * editor->scene.world->transform;
-				}
-				
-				ImGui::SameLine();
-				if(ImGui::Button("Mirror Z")){
-					mat4 flip = mat4(
-						1.000,  0.000, 0.000, 0.000,
-						0.000,  1.000, 0.000, 0.000,
-						0.000,  0.000,-1.000, 0.000,
-						0.000,  0.000, 0.000, 1.000);
-					editor->scene.world->transform = flip * editor->scene.world->transform;
-				}
-
 				endSection();
 			}
 

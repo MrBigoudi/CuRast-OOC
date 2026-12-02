@@ -864,6 +864,16 @@ void CuRast::draw(Scene* scene, vector<View> views){
 		dvlist.push_back({"    # total loaded nodes ", format("{:40L}  ", GpuVersionUI::nbTotalLoadedNodes)});
 		dvlist.push_back({"    # total stored nodes ", format("{:40L}  ", GpuVersionUI::nbTotalStoredNodes)});
 		dvlist.push_back({"    # total split nodes  ", format("{:40L}  ", GpuVersionUI::nbTotalSplitNodes)});
+		{
+			// Also in the overlay (see `makeDirectStats')
+			const LoaderProgress progress = LoaderGpuVersion::loadingProgress();
+			dvlist.push_back({"Loading:                 ", std::string(42, ' ')});
+			dvlist.push_back({"    # points to load     ", format("{:40L}  ", progress.nb_points_to_load)});
+			dvlist.push_back({"    # points inserted    ", format("{:40L}  ", progress.nb_points_inserted)});
+			dvlist.push_back({"    # points skipped     ", format("{:40L}  ", progress.nb_points_skipped)});
+			dvlist.push_back({"    # points remaining   ", format("{:40L}  ", progress.remaining())});
+			dvlist.push_back({"    # points per second  ", format("{:40L}  ", uint64_t(progress.points_per_second))});
+		}
 		dvlist.push_back({"Flow rates (per second): ", std::string(42, ' ')});
 		dvlist.push_back({"    # updates            ", format("max: {:7L}, min: {:7L}, avg: {:7L}  ", 
 			GpuVersionUI::maxNbUpdatesPerSecond, GpuVersionUI::minNbUpdatesPerSecond, GpuVersionUI::avgNbUpdatesPerSecond

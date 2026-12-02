@@ -294,6 +294,9 @@ struct OocSimLodSettings {
     /// While such an overview is read, at most this many batches are loaded at once (the overview keeps
     /// the other cores and most of the disk); 0 = automatic (half of the loading threads, at least 1)
     static inline uint32_t LOADING_THREADS_DURING_OVERVIEW;
+    /// Loading rate of the overlay: refreshed every LOAD_RATE_WINDOW_SECONDS, from the points inserted
+    /// during the last LOAD_RATE_WINDOW_SECONDS
+    static inline double LOAD_RATE_WINDOW_SECONDS;
     /// Preview of the loaded batches not sent yet: regions (at most 32) of points each
     static inline bool PREVIEW_ENABLED;
     static inline uint32_t PREVIEW_NB_REGIONS;

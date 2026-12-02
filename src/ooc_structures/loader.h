@@ -39,6 +39,25 @@ struct PointBatch {
 	uint32_t partial_version = 0;
 	/// Being decoded by a worker: its preview region is kept meanwhile
 	std::atomic<bool> is_decoding{false};
+	/// Overview batch (chunk points of the dropped files, inserted a second time by the regular
+	/// batches): not counted by the loading progress (`LoaderGpuVersion::loadingProgress')
+	bool is_overview = false;
+};
+
+/// Loading progress of the dropped files, for the overlay (see `LoaderGpuVersion::loadingProgress')
+struct LoaderProgress {
+    uint64_t nb_points_to_load = 0;     // points of every regular batch created (every dropped file)
+    uint64_t nb_points_inserted = 0;    // points of the regular batches inserted in the octree
+    uint64_t nb_points_skipped = 0;     // points of the batches skipped after failed loads
+    double points_per_second = 0.0;     // insertion rate over the last seconds
+    uint64_t remaining() const {
+        const uint64_t done = nb_points_inserted + nb_points_skipped;
+        return (done >= nb_points_to_load) ? 0 : nb_points_to_load - done;
+    }
+    float fraction() const {
+        if(nb_points_to_load == 0){return 0.0f;}
+        return float(double(nb_points_to_load - remaining()) / double(nb_points_to_load));
+    }
 };
 
 // Helper types of `LoaderGpuVersion', at namespace scope: a static member of a nested type can't use
@@ -349,6 +368,15 @@ struct LoaderGpuVersion {
 
 
     static void filesRecordUi();
+
+    /// Loading progress (points of the regular batches only: the overview points are inserted twice)
+    /// Written by the threads creating batches, the loading workers and the main thread
+    static inline std::atomic<uint64_t> nbPointsToLoad{0};
+    static inline std::atomic<uint64_t> nbPointsInserted{0};
+    static inline std::atomic<uint64_t> nbPointsSkipped{0};
+    /// The counters above with the insertion rate: updated every `OocSimLodSettings::LOAD_RATE_WINDOW_SECONDS',
+    /// from the points inserted during that period (main thread only: it keeps the last measure)
+    static LoaderProgress loadingProgress();
     static glm::vec3 batchHeaderCenter(const laszip_header& h);
 
     static inline std::atomic<float> cameraPosX{0.0f};

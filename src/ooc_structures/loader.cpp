@@ -266,6 +266,9 @@ void LoaderGpuVersion::fetchFromDevice(){
 				std::lock_guard<std::mutex> lock_record(filesRecordMtx);
 				filesRecord[*batch->file].nb_batches_inserted.fetch_add(1);
 			}
+			if(!batch->is_overview){
+				nbPointsInserted.fetch_add(batch->count, std::memory_order_relaxed);
+			}
 		}
 	}
 
@@ -1109,6 +1112,7 @@ void loaderCreateFileBatches(const LoaderFileEntry& entry, const std::vector<CPo
 		if(!pending.bounds.isValid()){ pending.bounds = header_bounds; }
 		LoaderGpuVersion::pendingBatches.push_back(std::move(pending));
 	}
+	LoaderGpuVersion::nbPointsToLoad.fetch_add(entry.num_points, std::memory_order_relaxed);
 }
 
 /// Chunk size of a LAZ file, read from its LASzip VLR ("laszip encoded", record 22204: the chunk
@@ -1406,6 +1410,7 @@ std::string loaderCreateOverviewBatches(const std::vector<std::optional<LoaderFi
 		new_batch->header = overview_header;
 		new_batch->first = 0;
 		new_batch->count = static_cast<uint32_t>(end - begin);
+		new_batch->is_overview = true;
 		// Already in memory: never picked by the disk loader (only `ToLoad' batches are), it goes
 		// through the same states as a loaded batch from here (Sent, ToRemove)
 		new_batch->state = BatchState::Loading;
@@ -1898,6 +1903,9 @@ bool LoaderGpuVersion::loadOneBatch(){
             println("ERROR: {} for '{}' (points {} to {}), {} attempts failed; the batch is skipped",
                 reason, *batch->file, batch->first, batch->first + batch->count, picked.nb_failures
             );
+            if(!batch->is_overview){
+                nbPointsSkipped.fetch_add(batch->count, std::memory_order_relaxed);
+            }
         }
         finish(will_retry);
     };
@@ -2064,6 +2072,10 @@ bool LoaderGpuVersion::loadOneBatch(){
             }
         }
     }
+    // The dropped points will never be inserted: counted as skipped by the loading progress
+    if(!batch->is_overview && points.size() < batch->count){
+        nbPointsSkipped.fetch_add(batch->count - points.size(), std::memory_order_relaxed);
+    }
     if(points.empty()){
         // Nothing valid: free the slot, nothing to send
         release_slot();
@@ -2180,6 +2192,29 @@ LoaderFilesTreeCache& loaderFilesTreeCache(){
     static LoaderFilesTreeCache cache = {};
     return cache;
 }
+}
+
+LoaderProgress LoaderGpuVersion::loadingProgress(){
+    LoaderProgress progress = {};
+    progress.nb_points_to_load = nbPointsToLoad.load(std::memory_order_relaxed);
+    progress.nb_points_inserted = nbPointsInserted.load(std::memory_order_relaxed);
+    progress.nb_points_skipped = nbPointsSkipped.load(std::memory_order_relaxed);
+
+    // Insertion rate: measured once per period of `LOAD_RATE_WINDOW_SECONDS' (points inserted during
+    // the period / its duration) and shown unchanged until the next period ends
+    static auto period_start = std::chrono::steady_clock::now();
+    static uint64_t period_start_points = progress.nb_points_inserted;
+    static double rate = 0.0;
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(now - period_start).count();
+    if(elapsed >= OocSimLodSettings::LOAD_RATE_WINDOW_SECONDS){
+        const uint64_t done = progress.nb_points_inserted;
+        rate = (done >= period_start_points) ? double(done - period_start_points) / elapsed : 0.0;
+        period_start = now;
+        period_start_points = done;
+    }
+    progress.points_per_second = rate;
+    return progress;
 }
 
 void LoaderGpuVersion::filesRecordUi(){

@@ -155,6 +155,14 @@ void GpuVersion::initConstraints(CuRast* editor, CUcontext* context) {
     // One segment per node drawn from the host voxel buffers: at most one per node id, and a segment
     // holds at least one voxel
     hostStaging.maxNbRenderedVoxelSegments = std::max(1u, std::min(hostStaging.maxNbConcurrentNodes, hostStaging.maxNbRenderedVoxels));
+    // Same for the points: their node gives their color in the "per node" / "per level" color modes
+    hostStaging.maxNbRenderedPointSegments = std::max(1u, std::min(hostStaging.maxNbConcurrentNodes, hostStaging.maxNbRenderedPoints));
+
+    // The budgets in use start at the capacities (the toolbar lowers them on demand)
+    renderingBudgets.points = OocSimLodSettings::MAX_NB_RENDERED_POINTS;
+    renderingBudgets.large_points = OocSimLodSettings::MAX_NB_RENDERED_LARGE_POINTS;
+    renderingBudgets.voxels = OocSimLodSettings::MAX_NB_RENDERED_VOXELS;
+    renderingBudgets.side_voxels = OocSimLodSettings::MAX_NB_RENDERED_SIDE_VOXELS;
 
     hostStaging.maxNbBatches = OocSimLodSettings::MAX_BATCHES_PER_OCTREE_UPDATE;
     hostStaging.maxBatchSize = OocSimLodSettings::MAX_POINTS_PER_BATCHES;
@@ -234,6 +242,11 @@ void GpuVersion::initHostSide(CuRast* editor, CUcontext* context) {
         (hostStaging.maxNbRenderedVoxels + RENDERED_VOXELS_TILE_SIZE - 1) / RENDERED_VOXELS_TILE_SIZE + 1));
     visStagingNbVoxelSegments = static_cast<uint32_t*>(allocHost<uint32_t>(1));
     *visStagingNbVoxelSegments = 0;
+    visStagingPointSegments = static_cast<CVoxelSegment*>(allocHost<CVoxelSegment>(hostStaging.maxNbRenderedPointSegments));
+    visStagingPointTiles = static_cast<uint32_t*>(allocHost<uint32_t>(
+        (hostStaging.maxNbRenderedPoints + RENDERED_VOXELS_TILE_SIZE - 1) / RENDERED_VOXELS_TILE_SIZE + 1));
+    visStagingNbPointSegments = static_cast<uint32_t*>(allocHost<uint32_t>(1));
+    *visStagingNbPointSegments = 0;
     nbNodesExchangedVisPoints = allocHost<uint32_t>(1);
     nbNodesExchangedVisVoxels = allocHost<uint32_t>(1);
     curNbVisNode = allocHost<uint32_t>(1);
@@ -372,6 +385,14 @@ void GpuVersion::initBuffers(CuRast* editor, CUcontext* context) {
     hostStaging.renderedVoxelTiles2 = alloc<uint32_t>(nb_rendered_voxel_tiles);
     hostStaging.nbRenderedVoxelSegments = 0;
     hostStaging.nbRenderedVoxelSegments2 = 0;
+    // Node of every rendered point (see `CGlobalVariables::renderedPointSegments')
+    const uint32_t nb_rendered_point_tiles = (hostStaging.maxNbRenderedPoints + RENDERED_VOXELS_TILE_SIZE - 1) / RENDERED_VOXELS_TILE_SIZE + 1;
+    hostStaging.renderedPointSegments = alloc<CVoxelSegment>(hostStaging.maxNbRenderedPointSegments);
+    hostStaging.renderedPointSegments2 = alloc<CVoxelSegment>(hostStaging.maxNbRenderedPointSegments);
+    hostStaging.renderedPointTiles = alloc<uint32_t>(nb_rendered_point_tiles);
+    hostStaging.renderedPointTiles2 = alloc<uint32_t>(nb_rendered_point_tiles);
+    hostStaging.nbRenderedPointSegments = 0;
+    hostStaging.nbRenderedPointSegments2 = 0;
 
 
     // Temporary buffers
@@ -525,6 +546,9 @@ void GpuVersion::destroy(CuRast *editor, CUcontext *context){
     CURuntime::assertCudaSuccess(cuMemFreeHost(visStagingVoxelSegments));
     CURuntime::assertCudaSuccess(cuMemFreeHost(visStagingVoxelTiles));
     CURuntime::assertCudaSuccess(cuMemFreeHost(visStagingNbVoxelSegments));
+    CURuntime::assertCudaSuccess(cuMemFreeHost(visStagingPointSegments));
+    CURuntime::assertCudaSuccess(cuMemFreeHost(visStagingPointTiles));
+    CURuntime::assertCudaSuccess(cuMemFreeHost(visStagingNbPointSegments));
 
     CURuntime::assertCudaSuccess(cuMemFreeHost(nbRenderedPoints));
     CURuntime::assertCudaSuccess(cuMemFreeHost(nbRenderedVoxels));
@@ -1863,6 +1887,15 @@ void GpuVersion::refreshHostNodesReadableCounts(){
 
 /// Find the visible nodes (single pass, no node limit) and build the streaming tasks:
 /// which nodes, how many points / voxels each one may write, and where in the staging buffers
+GpuVersion::RenderingBudgets GpuVersion::clampedRenderingBudgets(){
+    RenderingBudgets budgets = renderingBudgets;
+    budgets.points = std::min(budgets.points, OocSimLodSettings::MAX_NB_RENDERED_POINTS);
+    budgets.large_points = std::min(budgets.large_points, OocSimLodSettings::MAX_NB_RENDERED_LARGE_POINTS);
+    budgets.voxels = std::min(budgets.voxels, OocSimLodSettings::MAX_NB_RENDERED_VOXELS);
+    budgets.side_voxels = std::min(budgets.side_voxels, OocSimLodSettings::MAX_NB_RENDERED_SIDE_VOXELS);
+    return budgets;
+}
+
 void GpuVersion::visibilityUpdateSort(CuRast* editor, CUcontext* context){
     visibilityTasks.clear();
 
@@ -2171,12 +2204,15 @@ void GpuVersion::visibilityUpdateSort(CuRast* editor, CUcontext* context){
     // };
 
 
+    // The budgets in use (toolbar sliders), never above the capacities of the staging buffers: the
+    // offsets of the quotas stay within `maxNbRendered*' whatever the sliders say
+    const RenderingBudgets budgets = clampedRenderingBudgets();
     assign_quotas(&VisibilityTask::nb_points_total, &VisibilityTask::points_priority,
         &VisibilityTask::points_quota, &VisibilityTask::points_offset, false,
-        OocSimLodSettings::MAX_NB_RENDERED_POINTS, OocSimLodSettings::MAX_NB_RENDERED_LARGE_POINTS);
+        budgets.points, budgets.large_points);
     assign_quotas(&VisibilityTask::nb_voxels_total, &VisibilityTask::voxels_priority,
         &VisibilityTask::voxels_quota, &VisibilityTask::voxels_offset, true,
-        OocSimLodSettings::MAX_NB_RENDERED_VOXELS, OocSimLodSettings::MAX_NB_RENDERED_SIDE_VOXELS);
+        budgets.voxels, budgets.side_voxels);
 
     // Share the quota of every task between its RAM part and its disk part, in proportion of their
     // sizes (the RAM part never gets more than it holds, the disk part gets the rest)
@@ -2397,52 +2433,71 @@ void GpuVersion::visibilityUpdate(CuRast* editor, CUcontext* context){
     append_segments(visStagingVoxels, dst_rendered_voxels, &VisibilityTask::voxels_offset, &VisibilityTask::voxels_written);
     append_segments(visStagingPoints, dst_rendered_points, &VisibilityTask::points_offset, &VisibilityTask::points_written);
 
-    // Node of every packed voxel (`CGlobalVariables::renderedVoxelSegments'): the voxels of a task are
-    // packed in the task order, as above, so its segment starts where the previous ones end
-    {
+    // Node of every packed voxel / point (`CGlobalVariables::renderedVoxelSegments' /
+    // `renderedPointSegments'): the elements of a task are packed in the task order, as above, so its
+    // segment starts where the previous ones end
+    auto device_address = [&](const void* member){
+        return deviceStaging + (reinterpret_cast<uintptr_t>(member) - reinterpret_cast<uintptr_t>(&hostStaging));
+    };
+    // Returns the number of elements covered by the segments (the elements of the tasks beyond the
+    // segments, if that ever happened, are not drawn)
+    auto append_node_segments = [&](
+        uint32_t VisibilityTask::* written_member, uint32_t max_nb_segments,
+        CVoxelSegment* staging_segments, uint32_t* staging_tiles, uint32_t* staging_nb_segments,
+        uint32_t* nb_segments_member, uint32_t* nb_segments_member2,
+        CVoxelSegment* device_segments, CVoxelSegment* device_segments2,
+        uint32_t* device_tiles, uint32_t* device_tiles2
+    ) -> uint32_t {
         uint32_t nb_segments = 0;
         uint64_t first = 0;
         for(const VisibilityTask& task : visibilityTasks){
-            if(task.voxels_written == 0){continue;}
-            if(nb_segments >= hostStaging.maxNbRenderedVoxelSegments){break;}   // can't happen (one per node)
-            visStagingVoxelSegments[nb_segments] = CVoxelSegment{static_cast<uint32_t>(first), task.id};
+            if(task.*written_member == 0){continue;}
+            if(nb_segments >= max_nb_segments){break;}   // can't happen (one per node)
+            staging_segments[nb_segments] = CVoxelSegment{static_cast<uint32_t>(first), task.id};
             nb_segments++;
-            first += task.voxels_written;
+            first += task.*written_member;
         }
-        // The voxels of the tasks beyond the segments (if that ever happened) are not drawn
-        const uint32_t nb_voxels = (nb_segments == 0) ? 0u : static_cast<uint32_t>(first);
-        *(uint32_t*)nb_rendered_voxels_host = nb_voxels;
-        *visStagingNbVoxelSegments = nb_segments;
+        const uint32_t nb_elements = (nb_segments == 0) ? 0u : static_cast<uint32_t>(first);
+        *staging_nb_segments = nb_segments;
 
-        // Segment holding voxel t * RENDERED_VOXELS_TILE_SIZE, for every tile t
-        const uint32_t nb_tiles = (nb_voxels + RENDERED_VOXELS_TILE_SIZE - 1) / RENDERED_VOXELS_TILE_SIZE;
+        // Segment holding element t * RENDERED_VOXELS_TILE_SIZE, for every tile t
+        const uint32_t nb_tiles = (nb_elements + RENDERED_VOXELS_TILE_SIZE - 1) / RENDERED_VOXELS_TILE_SIZE;
         uint32_t segment = 0;
         for(uint32_t t = 0; t < nb_tiles; t++){
             const uint64_t tile_first = uint64_t(t) * RENDERED_VOXELS_TILE_SIZE;
-            while(segment + 1 < nb_segments && visStagingVoxelSegments[segment + 1].first <= tile_first){ segment++; }
-            visStagingVoxelTiles[t] = segment;
+            while(segment + 1 < nb_segments && staging_segments[segment + 1].first <= tile_first){ segment++; }
+            staging_tiles[t] = segment;
         }
 
-        auto device_address = [&](const void* member){
-            return deviceStaging + (reinterpret_cast<uintptr_t>(member) - reinterpret_cast<uintptr_t>(&hostStaging));
-        };
-        srcs_host.push_back((CUdeviceptr)visStagingNbVoxelSegments);
-        dsts_device.push_back(device_address(isUsingSecondRenderingBuffer
-            ? &hostStaging.nbRenderedVoxelSegments2 : &hostStaging.nbRenderedVoxelSegments));
+        srcs_host.push_back((CUdeviceptr)staging_nb_segments);
+        dsts_device.push_back(device_address(isUsingSecondRenderingBuffer ? nb_segments_member2 : nb_segments_member));
         sizes.push_back(sizeof(uint32_t));
         if(nb_segments > 0){
-            srcs_host.push_back((CUdeviceptr)visStagingVoxelSegments);
-            dsts_device.push_back((CUdeviceptr)(isUsingSecondRenderingBuffer
-                ? hostStaging.renderedVoxelSegments2 : hostStaging.renderedVoxelSegments));
+            srcs_host.push_back((CUdeviceptr)staging_segments);
+            dsts_device.push_back((CUdeviceptr)(isUsingSecondRenderingBuffer ? device_segments2 : device_segments));
             sizes.push_back(uint64_t(nb_segments) * sizeof(CVoxelSegment));
         }
         if(nb_tiles > 0){
-            srcs_host.push_back((CUdeviceptr)visStagingVoxelTiles);
-            dsts_device.push_back((CUdeviceptr)(isUsingSecondRenderingBuffer
-                ? hostStaging.renderedVoxelTiles2 : hostStaging.renderedVoxelTiles));
+            srcs_host.push_back((CUdeviceptr)staging_tiles);
+            dsts_device.push_back((CUdeviceptr)(isUsingSecondRenderingBuffer ? device_tiles2 : device_tiles));
             sizes.push_back(uint64_t(nb_tiles) * sizeof(uint32_t));
         }
-    }
+        return nb_elements;
+    };
+    // The voxels need their node for their position: those beyond the segments are not drawn
+    *(uint32_t*)nb_rendered_voxels_host = append_node_segments(&VisibilityTask::voxels_written,
+        hostStaging.maxNbRenderedVoxelSegments,
+        visStagingVoxelSegments, visStagingVoxelTiles, visStagingNbVoxelSegments,
+        &hostStaging.nbRenderedVoxelSegments, &hostStaging.nbRenderedVoxelSegments2,
+        hostStaging.renderedVoxelSegments, hostStaging.renderedVoxelSegments2,
+        hostStaging.renderedVoxelTiles, hostStaging.renderedVoxelTiles2);
+    // The points only need it for their color (per node / per level modes): their count is unchanged
+    append_node_segments(&VisibilityTask::points_written,
+        hostStaging.maxNbRenderedPointSegments,
+        visStagingPointSegments, visStagingPointTiles, visStagingNbPointSegments,
+        &hostStaging.nbRenderedPointSegments, &hostStaging.nbRenderedPointSegments2,
+        hostStaging.renderedPointSegments, hostStaging.renderedPointSegments2,
+        hostStaging.renderedPointTiles, hostStaging.renderedPointTiles2);
 
     // // TODO: to remove
     // if(total_voxels < total_voxels_on_disk || total_points < total_points_on_disk){
@@ -2799,7 +2854,7 @@ void GpuVersion::renderOctree(RenderTarget& target){
     // renderingSettings.debug_lod_to_render = CuRastSettings::debugLodToRender;
     renderingSettings.debug_lod_to_render = -1;
     renderingSettings.draw_every_x_points = (CuRastSettings::debugLodToRender <= 0) ? 1 : uint32_t(CuRastSettings::debugLodToRender);
-    renderingSettings.use_voxels_debug_color = CuRastSettings::voxelsDebugColor;
+    renderingSettings.color_mode = static_cast<uint32_t>(std::clamp(CuRastSettings::colorMode, 0, int(ColorModeCount) - 1));
     renderingSettings.min_pixel_span = CuRastSettings::minPixelSpan;
     renderingSettings.voxels_nb_points_per_axis = uint32_t(CuRastSettings::voxelsPointsPerAxis);
     renderingSettings.use_multiscale = CuRastSettings::useMultiScale;

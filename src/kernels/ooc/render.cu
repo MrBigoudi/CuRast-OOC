@@ -221,6 +221,119 @@ CIdAABB findRenderedVoxelNode(
     return segments[lo].id;
 }
 
+
+
+// ======================================================================================================
+// Color modes (`CColorMode'): the colors, the voxel debug colors, one color per node, one per level
+// ======================================================================================================
+
+/// Opaque color from 8-bit channels, in the layout of the point colors (red in the low byte)
+__device__ __forceinline__
+uint32_t packColorRGB(uint32_t r, uint32_t g, uint32_t b){
+    return 0xFF000000u | ((b & 0xFFu) << 16) | ((g & 0xFFu) << 8) | (r & 0xFFu);
+}
+
+/// Points that belong to no node of the octree yet (overview, loaded / pending batches) in the per node
+/// and per level modes
+__device__ constexpr uint32_t COLOR_MODE_NO_NODE_COLOR = 0xFF808080u;   // grey
+
+/// Level of a node from its box: every node is an exact subdivision of the root (side = root side /
+/// 2^level). `COctreeNode::level' is not used: the nodes keep it when the root grows (bottom-up),
+/// and the nodes drawn from the host buffers only have their id
+__device__ __forceinline__
+uint32_t nodeLevelFromBox(CIdAABB node_id){
+    const COctreeNode* root = globalVariables.mainOctree;
+    if(!root || node_id == CINVALID_ID || root->aabb_index == CINVALID_ID){return 0;}
+    const float root_side = maxSide(globalVariables.relationshipMap[root->aabb_index].aabb);
+    const float side = maxSide(globalVariables.relationshipMap[node_id].aabb);
+    if(!(side > 0.0f) || !(root_side >= side)){return 0;}
+    return uint32_t(floorf(log2f(root_side / side) + 0.5f));
+}
+
+/// One color per level, cycling through 12 distinct hues (neighbouring levels never look alike):
+/// red, green, blue, yellow, magenta, cyan, orange, purple, lime, pink, teal, brown (R, G, B)
+__constant__ uint8_t LEVEL_PALETTE[12][3] = {
+    {230,  25,  75}, { 60, 180,  75}, {  0, 130, 200}, {255, 225,  25},
+    {240,  50, 230}, { 70, 240, 240}, {245, 130,  48}, {145,  30, 180},
+    {210, 245,  60}, {250, 190, 212}, {  0, 128, 128}, {170, 110,  40}
+};
+
+__device__ __forceinline__
+uint32_t levelColor(uint32_t level){
+    const uint8_t* c = LEVEL_PALETTE[level % 12u];
+    return packColorRGB(c[0], c[1], c[2]);
+}
+
+/// One color per node: a hash of its id gives the hue; saturated, bright colors only
+__device__ __forceinline__
+uint32_t nodeIdColor(CIdAABB node_id){
+    uint32_t h = node_id;
+    h ^= h >> 16; h *= 0x7feb352du;
+    h ^= h >> 15; h *= 0x846ca68bu;
+    h ^= h >> 16;
+    const float hue = float(h & 0xFFFFu) / 65536.0f * 6.0f;            // [0, 6)
+    const float saturation = 0.65f + 0.35f * float((h >> 16) & 0xFFu) / 255.0f;
+    const float value = 0.75f + 0.25f * float((h >> 24) & 0xFFu) / 255.0f;
+    const int sector = min(int(hue), 5);
+    const float f = hue - float(sector);
+    const float p = value * (1.0f - saturation);
+    const float q = value * (1.0f - saturation * f);
+    const float t = value * (1.0f - saturation * (1.0f - f));
+    float r = value, g = t, b = p;
+    switch(sector){
+        case 0: r = value; g = t;     b = p;     break;
+        case 1: r = q;     g = value; b = p;     break;
+        case 2: r = p;     g = value; b = t;     break;
+        case 3: r = p;     g = q;     b = value; break;
+        case 4: r = t;     g = p;     b = value; break;
+        default: r = value; g = p;    b = q;     break;
+    }
+    return packColorRGB(uint32_t(r * 255.0f + 0.5f), uint32_t(g * 255.0f + 0.5f), uint32_t(b * 255.0f + 0.5f));
+}
+
+/// Color of a node in the per node / per level modes (any other mode: 0, unused);
+/// `CINVALID_ID': not in the octree (grey)
+__device__ __forceinline__
+uint32_t nodeModeColor(const CRenderingSettings& settings, CIdAABB node_id){
+    if(settings.color_mode != ColorModeNode && settings.color_mode != ColorModeLevel){return 0;}
+    if(node_id == CINVALID_ID){return COLOR_MODE_NO_NODE_COLOR;}
+    return (settings.color_mode == ColorModeNode) ? nodeIdColor(node_id) : levelColor(nodeLevelFromBox(node_id));
+}
+
+/// Node color of a point not inserted yet (pending batches, preview, overview): the color of the
+/// deepest resident node containing it, found by descending the octree from the root; grey outside
+/// of the root (or without octree). Only in the per node / per level modes (any other mode: 0)
+__device__ __forceinline__
+uint32_t pointNodeModeColor(const CRenderingSettings& settings, const vec3& position){
+    if(settings.color_mode != ColorModeNode && settings.color_mode != ColorModeLevel){return 0;}
+    const COctreeNode* node = globalVariables.mainOctree;
+    if(!node){return COLOR_MODE_NO_NODE_COLOR;}
+    const CAABB& root = globalVariables.relationshipMap[node->aabb_index].aabb;
+    if(position.x < root.mins.x || position.y < root.mins.y || position.z < root.mins.z
+        || position.x > root.maxs.x || position.y > root.maxs.y || position.z > root.maxs.z
+    ){return COLOR_MODE_NO_NODE_COLOR;}
+    for(uint32_t depth = 0; depth < 256; depth++){
+        const uint32_t index = globalVariables.relationshipMap[node->aabb_index].aabb.getNextChildIndex(position);
+        const COctreeNode* child = node->children[index];
+        if(!child){break;}
+        node = child;
+    }
+    return nodeModeColor(settings, node->aabb_index);
+}
+
+/// Color drawn for an element: its own color, its voxel debug color, or the color of its node
+/// (`node_color', from `nodeModeColor')
+__device__ __forceinline__
+uint32_t modeColor(const CRenderingSettings& settings, uint32_t original, uint32_t voxel_debug, uint32_t node_color){
+    switch(settings.color_mode){
+        case ColorModeVoxelDebug: return voxel_debug;
+        case ColorModeNode:
+        case ColorModeLevel: return node_color;
+        default: return original;
+    }
+}
+
+
 /// Draw a voxel as a camera-facing square of side `cell_size * splat.scale' (world units), in every
 /// pyramid level like `drawPoint'. A square smaller than a pixel covers the pixel of its centre (same
 /// as `drawPoint'); `cell_size <= 0' or `splat.scale <= 0' falls back to `drawPoint'
@@ -355,6 +468,7 @@ void drawAllPoints(
     uint32_t nb_threads_per_block = block.num_threads();
 
     CPointChunk* cur_points = node->points;
+    const uint32_t node_color = nodeModeColor(settings, node->aabb_index);
 
     while(cur_points){
         for(uint32_t i = thread_id; i < cur_points->size; i += nb_threads_per_block){
@@ -362,7 +476,7 @@ void drawAllPoints(
             if(i % settings.draw_every_x_points != 0){continue;}
 
             const CPoint& point = cur_points->points[i];
-            drawPoint(target, settings, point.position, point.color);
+            drawPoint(target, settings, point.position, modeColor(settings, point.color, point.color, node_color));
         }
         cur_points = cur_points->next;
     }
@@ -749,7 +863,7 @@ void kernel_replace_unloaded_nodes(
                 }
                 if(!can_render){continue;}
 
-                uint32_t voxel_color = settings.use_voxels_debug_color ? color : voxel.color;
+                uint32_t voxel_color = modeColor(settings, voxel.color, color, nodeModeColor(settings, node->aabb_index));
                 uint32_t nb_points_per_axis = min(8, depth + 1 - node->level);
 
                 drawPoint(target, settings, voxel_position, voxel_color, node->level);
@@ -798,15 +912,29 @@ void kernel_draw_visibility_cache(
     if(nb_segments == 0){ nb_voxels = 0; }
     const uint32_t nb_tiles = (nb_voxels + RENDERED_VOXELS_TILE_SIZE - 1) / RENDERED_VOXELS_TILE_SIZE;
 
+    // Node of the points: only for the per node / per level colors (same layout as the voxels)
+    const bool needs_point_nodes = settings.color_mode == ColorModeNode || settings.color_mode == ColorModeLevel;
+    const CVoxelSegment* point_segments = is_second ? globalVariables.renderedPointSegments2 : globalVariables.renderedPointSegments;
+    const uint32_t nb_point_segments = min(
+        is_second ? globalVariables.nbRenderedPointSegments2 : globalVariables.nbRenderedPointSegments,
+        globalVariables.maxNbRenderedPointSegments
+    );
+    const uint32_t* point_tiles = is_second ? globalVariables.renderedPointTiles2 : globalVariables.renderedPointTiles;
+    const uint32_t nb_point_tiles = (nb_points + RENDERED_VOXELS_TILE_SIZE - 1) / RENDERED_VOXELS_TILE_SIZE;
+
     // Render points
     for(uint32_t point_id = thread_id; point_id < nb_points; point_id += nb_threads){
         // For dataset creation
         if(point_id % settings.draw_every_x_points != 0){continue;}
 
         const CPoint& point = rendered_points[point_id];
-        drawPoint(target, settings, point.position,
-            settings.use_voxels_debug_color ? 0xff00ffff : point.color
-        );
+        uint32_t node_color = 0;
+        if(needs_point_nodes){
+            const CIdAABB node_id = (nb_point_segments == 0) ? CINVALID_ID
+                : findRenderedVoxelNode(point_id, point_segments, nb_point_segments, point_tiles, nb_point_tiles);
+            node_color = nodeModeColor(settings, node_id);
+        }
+        drawPoint(target, settings, point.position, modeColor(settings, point.color, 0xff00ffff, node_color));
     }
 
     // Render voxels: their node (segments) gives their position and their size
@@ -821,7 +949,7 @@ void kernel_draw_visibility_cache(
         const float cell_size = voxelCellSize(node_aabb);
         const uint32_t voxel_color = voxel.color & 0x00FFFFFFu;
         drawSplat(target, settings, splat, voxel.getPosition(node_aabb),
-            settings.use_voxels_debug_color ? 0xffff00ff : voxel_color, cell_size
+            modeColor(settings, voxel_color, 0xffff00ff, nodeModeColor(settings, node_id)), cell_size
         );
     }
 }
@@ -894,7 +1022,7 @@ void kernel_draw_pending_batches(
             // Points outside of the octree root are moved to the origin by the update: not data
             if(point.position == vec3(0.0f, 0.0f, 0.0f)){continue;}
             drawPoint(target, settings, point.position,
-                settings.use_voxels_debug_color ? 0xff00ff00u : point.color
+                modeColor(settings, point.color, 0xff00ff00u, pointNodeModeColor(settings, point.position))
             );
         }
     }
@@ -937,7 +1065,7 @@ void kernel_draw_preview_batches(
 
         const CPoint point = points[i];
         drawPoint(target, settings, point.position,
-            settings.use_voxels_debug_color ? 0xff0080ffu : point.color
+            modeColor(settings, point.color, 0xff0080ffu, pointNodeModeColor(settings, point.position))
         );
     }
 }
@@ -970,11 +1098,12 @@ void drawEvictedNode(
 
     // The points and the voxels are both relative to the box of the node
     const CAABB& aabb = globalVariables.relationshipMap[node_id].aabb;
+    const uint32_t node_color = nodeModeColor(settings, node_id);
     for(uint32_t i = thread_id; i < nb_points; i += nb_threads_per_block){
         // For dataset creation
         if(i % settings.draw_every_x_points != 0){continue;}
         const CPackedPoint point = points[i];
-        drawPoint(target, settings, point.getPosition(aabb), point.color);
+        drawPoint(target, settings, point.getPosition(aabb), modeColor(settings, point.color, point.color, node_color));
     }
 
     if(is_cut){
@@ -984,7 +1113,7 @@ void drawEvictedNode(
             if(i % settings.draw_every_x_points != 0){continue;}
             const CVoxel voxel = voxels[i];
             drawSplat(target, settings, splat, voxel.getPosition(aabb),
-                settings.use_voxels_debug_color ? 0xffff00ff : (voxel.color & 0x00FFFFFFu), cell_size
+                modeColor(settings, voxel.color & 0x00FFFFFFu, 0xffff00ff, node_color), cell_size
             );
         }
     }
@@ -1059,6 +1188,7 @@ void drawVoxelsInOctants(
     uint32_t min_level_color = 0xffffff00; // cyan
     uint32_t max_level_color = 0xff00ffff; // yellow
     uint32_t color = linearGradient(color_factor, min_level_color, max_level_color);
+    const uint32_t node_color = nodeModeColor(settings, node->aabb_index);
 
     while(cur_voxels){
         for(uint32_t i = thread_id; i < cur_voxels->size; i += nb_threads_per_block){
@@ -1069,7 +1199,7 @@ void drawVoxelsInOctants(
             const uint32_t octant = uint32_t(voxel.getOctant());
             if(!(child_mask & (1u << octant))){continue;}
 
-            uint32_t voxel_color = settings.use_voxels_debug_color ? color : (voxel.color & 0x00FFFFFFu);
+            uint32_t voxel_color = modeColor(settings, voxel.color & 0x00FFFFFFu, color, node_color);
             drawSplat(target, settings, splat, voxel.getPosition(aabb), voxel_color, cell_size, node->level + 1);
         }
         cur_voxels = cur_voxels->next;
@@ -1170,6 +1300,7 @@ void drawAllVoxels(
     uint32_t min_level_color = 0xffffff00; // cyan
     uint32_t max_level_color = 0xff00ffff; // yellow
     uint32_t color = linearGradient(color_factor, min_level_color, max_level_color);   
+    const uint32_t node_color = nodeModeColor(settings, node->aabb_index);
 
     while(cur_voxels){
         for(uint32_t i = thread_id; i < cur_voxels->size; i += nb_threads_per_block){
@@ -1177,7 +1308,7 @@ void drawAllVoxels(
             if(i % settings.draw_every_x_points != 0){continue;}
 
             const CVoxel voxel = cur_voxels->voxels[i];
-            uint32_t voxel_color = settings.use_voxels_debug_color ? color : (voxel.color & 0x00FFFFFFu);
+            uint32_t voxel_color = modeColor(settings, voxel.color & 0x00FFFFFFu, color, node_color);
             drawSplat(target, settings, splat, voxel.getPosition(aabb), voxel_color, cell_size,
                 node->level + 1
             );
