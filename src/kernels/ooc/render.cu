@@ -966,9 +966,8 @@ void kernel_draw_visibility_cache(
         const CAABB& node_aabb = globalVariables.relationshipMap[node_id].aabb;
 
         const float cell_size = voxelCellSize(node_aabb);
-        // With its overview tag: `modeColor' drops it (only the per-file overview mode reads it)
         drawSplat(target, settings, splat, voxel.getPosition(node_aabb),
-            modeColor(settings, voxel.color, 0xffff00ff, nodeModeColor(settings, node_id)), cell_size
+            modeColor(settings, voxel.color & COLOR_RGB_MASK, 0xffff00ff, nodeModeColor(settings, node_id)), cell_size
         );
     }
 }
@@ -1134,7 +1133,7 @@ void drawEvictedNode(
             if(i % settings.draw_every_x_points != 0){continue;}
             const CVoxel voxel = voxels[i];
             drawSplat(target, settings, splat, voxel.getPosition(aabb),
-                modeColor(settings, voxel.color, 0xffff00ff, node_color), cell_size
+                modeColor(settings, voxel.color & COLOR_RGB_MASK, 0xffff00ff, node_color), cell_size
             );
         }
     }
@@ -1220,7 +1219,7 @@ void drawVoxelsInOctants(
             const uint32_t octant = uint32_t(voxel.getOctant());
             if(!(child_mask & (1u << octant))){continue;}
 
-            uint32_t voxel_color = modeColor(settings, voxel.color, color, node_color);
+            uint32_t voxel_color = modeColor(settings, voxel.color & COLOR_RGB_MASK, color, node_color);
             drawSplat(target, settings, splat, voxel.getPosition(aabb), voxel_color, cell_size, node->level + 1);
         }
         cur_voxels = cur_voxels->next;
@@ -1329,7 +1328,7 @@ void drawAllVoxels(
             if(i % settings.draw_every_x_points != 0){continue;}
 
             const CVoxel voxel = cur_voxels->voxels[i];
-            uint32_t voxel_color = modeColor(settings, voxel.color, color, node_color);
+            uint32_t voxel_color = modeColor(settings, voxel.color & COLOR_RGB_MASK, color, node_color);
             drawSplat(target, settings, splat, voxel.getPosition(aabb), voxel_color, cell_size,
                 node->level + 1
             );

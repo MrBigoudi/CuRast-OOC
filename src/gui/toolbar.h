@@ -261,11 +261,9 @@ void CuRast::makeToolbar(){
 				ImGui::SameLine();
 				ImGui::RadioButton("Level##colorMode", &CuRastSettings::colorMode, int(ColorModeLevel));
 				if(ImGui::IsItemHovered()) ImGui::SetTooltip("One color per octree level (points and voxels)\nGrey: points not in the octree yet (overview, loaded batches)");
-				// Own row: a fifth button on the row above would widen the column (fixed-fit table)
-				ImGui::Text("           ");
 				ImGui::SameLine();
 				ImGui::RadioButton("Overview per file##colorMode", &CuRastSettings::colorMode, int(ColorModeOverviewFile));
-				if(ImGui::IsItemHovered()) ImGui::SetTooltip("One color per dropped file for its overview points (one point per LAZ chunk),\nand for the voxels sampled from them; every other point keeps its color");
+				if(ImGui::IsItemHovered()) ImGui::SetTooltip("One color per dropped file for its overview points (one point per LAZ chunk);\nvoxels and every other point keep their colors");
 
 				ImGui::Text("Background:");
 				ImGui::SameLine();
