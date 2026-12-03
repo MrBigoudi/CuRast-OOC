@@ -1109,6 +1109,27 @@ enum CColorMode : uint32_t {
 	ColorModeCount = 5
 };
 
+/// Overview surface (see `LoaderGpuVersion::initMesh'): the chunk points of every dropped file,
+/// triangulated in the XY plane, drawn until the regular batches of their region are inserted
+/// A vertex is a chunk point with the id of the regular batch holding it (the batch that replaces it):
+/// a triangle is no longer drawn once the batches of its three vertices are inserted
+constexpr uint32_t OVERVIEW_MESH_NO_BATCH = 0xFFFFFFFFu;   // never replaced (overview only, no id left)
+struct COverviewMeshVertex {
+	glm::vec3 position;
+	uint32_t color;      // same encoding as `CPoint::color' (overview tag included)
+	uint32_t batch_id;   // global id of its regular batch, `OVERVIEW_MESH_NO_BATCH' if none
+};
+static_assert(sizeof(COverviewMeshVertex) == 20, "COverviewMeshVertex is meant to be 20 bytes");
+/// A record of the triangle buffer: a triangle (3 vertex indices), or a splat (auto splats method) when
+/// its first word has OVERVIEW_MESH_SPLAT_FLAG: the index of its vertex in the other bits, then its packed
+/// normal and shape (see `overviewMeshDecodeSplat'); a splat is no longer drawn once its vertex's batch
+/// is inserted. Same value as `OVERVIEW_SPLAT_FLAG' (overviewMesh.h, host only)
+constexpr uint32_t OVERVIEW_MESH_SPLAT_FLAG = 0x80000000u;
+struct COverviewMeshTriangle {
+	uint32_t vertices[3];   // indices into the vertex buffer (or a splat, see OVERVIEW_MESH_SPLAT_FLAG)
+};
+static_assert(sizeof(COverviewMeshTriangle) == 12, "COverviewMeshTriangle is meant to be 12 bytes");
+
 struct CRenderingSettings {
 	int32_t debug_lod_to_render = -1;
 	uint32_t color_mode = ColorModeOriginal;   // `CColorMode'

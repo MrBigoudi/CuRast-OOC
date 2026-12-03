@@ -350,21 +350,83 @@ OVERVIEW_FALLBACK_STRIDE = 50_000
 ### points hold the overview of ~100 billion points). 0 = disabled
 ### With DERIVE_AUTOMATIC_PROPERTIES, reduced to take at most 2% of the usable memory
 OVERVIEW_BUFFER_MAX_POINTS = 2_000_000
-### Order in which the files of a drop are read for the overview (also in the File Explorer window):
+### Overview surface: the chunk points of every file are triangulated as soon as they are read, the files of a
+### drop are joined once every file is read, and every triangle is drawn until the regular batches of its three
+### vertices are inserted (the surface disappears batch by batch while the real points arrive)
+### Method (also in the toolbar: the surface of the loaded drops is rebuilt in the background with the new method,
+### in the same buffers; unless "none" here: nothing is allocated then and the toolbar can't enable it):
+###   "none"        (no surface, no memory)
+###   "delaunay_xy" (LidarScout's first stage without its network: 2D Delaunay in the XY plane, 2.5D: terrain)
+###   "immesh"      (ImMesh's voxel-wise meshing: local PCA planes, 3D: facades, objects; 5-10x slower to build)
+###   "ball_pivoting" (a ball rolls over the points: 3D; open where the points are too sparse for the ball, as with
+###                 LidarScout's chunk points; ~10x slower to build)
+###   "auto_splats" (Auto Splats computed once per file: an opaque ellipse per chunk point in the PCA plane of its
+###                 nearest points, sized by their distance; no triangle, no seam; about as fast as delaunay_xy)
+OVERVIEW_MESH_METHOD = "delaunay_xy"
+### At most OVERVIEW_MESH_MAX_VERTICES vertices (20 bytes each, plus 2.5 triangles of 12 bytes: 50 bytes per
+### vertex of device memory, as much pinned host memory; one vertex per LAZ chunk, so 500K vertices hold the
+### surface of ~25 billion points; the files that don't fit get none). 0 = disabled
+### With DERIVE_AUTOMATIC_PROPERTIES, reduced to take at most 2% of the usable memory
+OVERVIEW_MESH_MAX_VERTICES = 500_000
+### Triangles with an edge longer than this many times the 95th percentile of their file's edge lengths are
+### dropped: only the slivers along the outlines. Chunk points are clustered along the flight lines, so the gaps
+### of their sampling are as long as real empty areas (water): a tighter limit cuts holes in the land, and the
+### triangles over water disappear with their batches anyway. 0 = no limit
+OVERVIEW_MESH_MAX_EDGE_FACTOR = 3.0
+### delaunay_xy: chunk points further than this many times the median edge length from the median height of their
+### neighbours are not triangulated (noise returns: spikes). immesh: points further than this many scales (median
+### distance to the 6th nearest point) from the PCA plane of a voxel are not triangulated by that voxel. 0 = kept
+OVERVIEW_MESH_OUTLIER_FACTOR = 1.0
+### immesh: voxel side (in scales), nearest neighbours gathered for every point of a voxel (doubled, up to twice,
+### while they are nearly collinear: points along a flight line), largest angle of a triangle in the projection
+### plane (degrees), and filling of the gaps between the local planes with the Delaunay XY triangles that are not
+### steep (chunk points are too sparse for the local planes alone to cover a file)
+OVERVIEW_MESH_IMMESH_VOXEL_FACTOR = 1.0
+OVERVIEW_MESH_IMMESH_MAX_NEIGHBOURS = 20
+OVERVIEW_MESH_IMMESH_MAX_ANGLE = 170.0
+OVERVIEW_MESH_IMMESH_FILL_GAPS = true
+### ball_pivoting: radius of the first ball (in scales: median distance to the 6th nearest point) and number of
+### passes (the ball doubles at every pass; the open edges pivot again)
+OVERVIEW_MESH_BALL_RADIUS_FACTOR = 0.5
+OVERVIEW_MESH_BALL_PASSES = 4
+### auto_splats: nearest points of a splat (k), radius factor (minor radius = this x sqrt(r_k^2 / k), r_k: distance
+### to the k-th nearest point; 2 in the paper), largest ratio of the major to the minor radius (1 = disks)
+OVERVIEW_MESH_SPLAT_NEIGHBOURS = 10
+OVERVIEW_MESH_SPLAT_RADIUS_FACTOR = 2.0
+OVERVIEW_MESH_SPLAT_MAX_ANISOTROPY = 2.0
+### Smoothing of the vertex colors of a drop once all its files are read (also in the toolbar, applied to the drops
+### already drawn; the colors of the chunk points are kept to switch back):
+###   "none"               (the colors of the chunk points)
+###   "laplacian"          (mean of the neighbours in the triangles, seams included: across the files)
+###   "weighted_laplacian" (same, Gaussian weights of the edge lengths: uneven sampling counts less)
+###   "gaussian_knn"       (Gaussian mean of the OVERVIEW_MESH_COLOR_NEIGHBOURS nearest points, whatever the triangles:
+###                         works with every method, splats included)
+### Iterations of the laplacians (c <- (c + mean of the neighbours) / 2; no effect without triangles)
+OVERVIEW_MESH_COLOR_SMOOTHING = "none"
+OVERVIEW_MESH_COLOR_ITERATIONS = 2
+OVERVIEW_MESH_COLOR_NEIGHBOURS = 8
+### Depth of the surface scaled by 1 + this when it is drawn: real points on it or slightly behind it win
+OVERVIEW_MESH_DEPTH_BIAS = 0.02
+### Regular batches able to retire triangles (one bit each); the batches created beyond keep their triangles
+### until every drop is retired. 4M batches of 1M points = 4000 billion points (512 KB)
+OVERVIEW_MESH_MAX_BATCH_IDS = 4_194_304
+### Draw the overview surface at startup (also in the toolbar)
+OVERVIEW_MESH_DRAW = true
+### Order in which the files of a drop are read for the overview (also in the toolbar, Overview section):
 ###   "as_dropped"   (folder order: a dataset tiled by name fills tile after tile)
 ###   "shuffled"     (random: the whole area fills evenly, denser and denser)
 ###   "center_first" (from the centre of the dropped area outwards)
 OVERVIEW_FILL_ORDER = "shuffled"
-### Move the camera onto the dropped files as soon as their headers are read (also in the File Explorer window)
+### Move the camera onto the dropped files as soon as their headers are read (also in the toolbar, Overview section)
 AUTO_FOCUS_ON_DROP = true
 ### Create the regular batches of a file as soon as its chunk points are read: the loading workers start on
-### the files already read (the closest first) while the overview reads the others (also in the File
-### Explorer window). false: the regular batches are created once every file of the drop is read
+### the files already read (the closest first) while the overview reads the others (also in the
+### toolbar, Overview section). false: the regular batches are created once every file of the drop is read
 ### (always the case for a first drop whose headers have no valid bounds: the overview sets the root)
 LOAD_BATCHES_DURING_OVERVIEW = true
 ### Only the overview goes into the octree: the overview batches of a drop are inserted as usual, its regular
-### batches are never created, so nothing else of the dropped files is loaded (also in the File Explorer
-### window; read once per drop). LOAD_BATCHES_DURING_OVERVIEW has no effect then
+### batches are never created, so nothing else of the dropped files is loaded (also in the toolbar,
+### Overview section; read once per drop). LOAD_BATCHES_DURING_OVERVIEW has no effect then
 LOAD_OVERVIEW_ONLY = false
 ### While such an overview is read, at most this many batches are loaded at once, and the overview reads
 ### with the other cores; 0 = automatic (half of the loading threads, at least 1)

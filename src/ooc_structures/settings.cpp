@@ -236,6 +236,48 @@ void OocSimLodSettings::init_loader(){
     OVERVIEW_FALLBACK_STRIDE = init_field<uint32_t>("OVERVIEW_FALLBACK_STRIDE", 50'000);
     OVERVIEW_BUFFER_MAX_POINTS = init_field<uint32_t>("OVERVIEW_BUFFER_MAX_POINTS", 2'000'000);
     {
+        const std::string method = init_field<std::string>("OVERVIEW_MESH_METHOD", "delaunay_xy");
+        if(method == "none"){ OVERVIEW_MESH_METHOD = OVERVIEW_MESH_NONE; }
+        else if(method == "delaunay_xy"){ OVERVIEW_MESH_METHOD = OVERVIEW_MESH_DELAUNAY_XY; }
+        else if(method == "immesh"){ OVERVIEW_MESH_METHOD = OVERVIEW_MESH_IMMESH; }
+        else if(method == "ball_pivoting"){ OVERVIEW_MESH_METHOD = OVERVIEW_MESH_BALL_PIVOTING; }
+        else if(method == "auto_splats"){ OVERVIEW_MESH_METHOD = OVERVIEW_MESH_AUTO_SPLATS; }
+        else {
+            println("WARNING: unknown OVERVIEW_MESH_METHOD '{}' (none, delaunay_xy, immesh, ball_pivoting or auto_splats): "
+                "delaunay_xy is used", method);
+            OVERVIEW_MESH_METHOD = OVERVIEW_MESH_DELAUNAY_XY;
+        }
+    }
+    OVERVIEW_MESH_MAX_VERTICES = init_field<uint32_t>("OVERVIEW_MESH_MAX_VERTICES", 500'000);
+    OVERVIEW_MESH_MAX_EDGE_FACTOR = init_field<float>("OVERVIEW_MESH_MAX_EDGE_FACTOR", 3.0f);
+    OVERVIEW_MESH_OUTLIER_FACTOR = init_field<float>("OVERVIEW_MESH_OUTLIER_FACTOR", 1.0f);
+    OVERVIEW_MESH_IMMESH_VOXEL_FACTOR = init_field<float>("OVERVIEW_MESH_IMMESH_VOXEL_FACTOR", 1.0f);
+    OVERVIEW_MESH_IMMESH_MAX_NEIGHBOURS = init_field<uint32_t>("OVERVIEW_MESH_IMMESH_MAX_NEIGHBOURS", 20);
+    OVERVIEW_MESH_IMMESH_MAX_ANGLE = init_field<float>("OVERVIEW_MESH_IMMESH_MAX_ANGLE", 170.0f);
+    OVERVIEW_MESH_IMMESH_FILL_GAPS = init_field<bool>("OVERVIEW_MESH_IMMESH_FILL_GAPS", true);
+    OVERVIEW_MESH_BALL_RADIUS_FACTOR = init_field<float>("OVERVIEW_MESH_BALL_RADIUS_FACTOR", 0.5f);
+    OVERVIEW_MESH_BALL_PASSES = init_field<uint32_t>("OVERVIEW_MESH_BALL_PASSES", 4);
+    OVERVIEW_MESH_SPLAT_NEIGHBOURS = init_field<uint32_t>("OVERVIEW_MESH_SPLAT_NEIGHBOURS", 10);
+    OVERVIEW_MESH_SPLAT_RADIUS_FACTOR = init_field<float>("OVERVIEW_MESH_SPLAT_RADIUS_FACTOR", 2.0f);
+    OVERVIEW_MESH_SPLAT_MAX_ANISOTROPY = init_field<float>("OVERVIEW_MESH_SPLAT_MAX_ANISOTROPY", 2.0f);
+    {
+        const std::string smoothing = init_field<std::string>("OVERVIEW_MESH_COLOR_SMOOTHING", "none");
+        if(smoothing == "none"){ OVERVIEW_MESH_COLOR_SMOOTHING = OVERVIEW_MESH_COLOR_NONE; }
+        else if(smoothing == "laplacian"){ OVERVIEW_MESH_COLOR_SMOOTHING = OVERVIEW_MESH_COLOR_LAPLACIAN; }
+        else if(smoothing == "weighted_laplacian"){ OVERVIEW_MESH_COLOR_SMOOTHING = OVERVIEW_MESH_COLOR_WEIGHTED_LAPLACIAN; }
+        else if(smoothing == "gaussian_knn"){ OVERVIEW_MESH_COLOR_SMOOTHING = OVERVIEW_MESH_COLOR_GAUSSIAN_KNN; }
+        else {
+            println("WARNING: unknown OVERVIEW_MESH_COLOR_SMOOTHING '{}' (none, laplacian, weighted_laplacian or gaussian_knn): "
+                "none is used", smoothing);
+            OVERVIEW_MESH_COLOR_SMOOTHING = OVERVIEW_MESH_COLOR_NONE;
+        }
+    }
+    OVERVIEW_MESH_COLOR_ITERATIONS = init_field<uint32_t>("OVERVIEW_MESH_COLOR_ITERATIONS", 2);
+    OVERVIEW_MESH_COLOR_NEIGHBOURS = init_field<uint32_t>("OVERVIEW_MESH_COLOR_NEIGHBOURS", 8);
+    OVERVIEW_MESH_DEPTH_BIAS = init_field<float>("OVERVIEW_MESH_DEPTH_BIAS", 0.02f);
+    OVERVIEW_MESH_MAX_BATCH_IDS = init_field<uint32_t>("OVERVIEW_MESH_MAX_BATCH_IDS", 1u << 22);
+    OVERVIEW_MESH_DRAW = init_field<bool>("OVERVIEW_MESH_DRAW", true);
+    {
         const std::string order = init_field<std::string>("OVERVIEW_FILL_ORDER", "shuffled");
         if(order == "as_dropped"){ OVERVIEW_FILL_ORDER = OVERVIEW_FILL_AS_DROPPED; }
         else if(order == "shuffled"){ OVERVIEW_FILL_ORDER = OVERVIEW_FILL_SHUFFLED; }
@@ -318,12 +360,14 @@ void OocSimLodSettings::init_default(){
         uint64_t vis_ram_cache;
         uint32_t preview_points_per_region;
         uint32_t overview_buffer_points;
+        uint32_t overview_mesh_vertices;
     };
     static const Requested requested = {
         MAX_NB_RENDERED_POINTS, MAX_NB_RENDERED_LARGE_POINTS,
         MAX_NB_RENDERED_VOXELS, MAX_NB_RENDERED_SIDE_VOXELS,
         MAX_BATCHES_PER_OCTREE_UPDATE, MAX_NB_NODES_TO_EXCHANGE, MAX_NB_NODES,
-        VIS_RAM_CACHE_MAX_BYTES, PREVIEW_POINTS_PER_REGION, OVERVIEW_BUFFER_MAX_POINTS
+        VIS_RAM_CACHE_MAX_BYTES, PREVIEW_POINTS_PER_REGION, OVERVIEW_BUFFER_MAX_POINTS,
+        OVERVIEW_MESH_MAX_VERTICES
     };
 
     constexpr double MB = 1024.0 * 1024.0;
@@ -537,6 +581,23 @@ void OocSimLodSettings::init_default(){
     const double overview_memory = double(OVERVIEW_BUFFER_MAX_POINTS) * point_bytes;
 
     // ===================================================================================================
+    // 6c. Overview surface: the toml size (500K vertices = 25 MB with their triangles: the chunk points of
+    //     ~25 billion points), at most 2% of the usable memory. The files that don't fit get no surface
+    //     (see `LoaderGpuVersion::initMesh'); the inserted-batch bits are counted too
+    // ===================================================================================================
+    constexpr double OVERVIEW_MESH_MEMORY_FRACTION = 0.02;
+    const double mesh_vertex_bytes = sizeof(COverviewMeshVertex)
+        + OVERVIEW_MESH_TRIANGLES_PER_VERTEX * sizeof(COverviewMeshTriangle);
+    if(OVERVIEW_MESH_METHOD != OVERVIEW_MESH_NONE && requested.overview_mesh_vertices > 0){
+        const double vertices_fit = OVERVIEW_MESH_MEMORY_FRACTION * usable / mesh_vertex_bytes;
+        OVERVIEW_MESH_MAX_VERTICES = toU32(std::min<uint64_t>(requested.overview_mesh_vertices,
+            std::max<uint64_t>(65'536, roundDown(vertices_fit, 1024))));
+    }
+    const double overview_mesh_memory = (OVERVIEW_MESH_METHOD != OVERVIEW_MESH_NONE && OVERVIEW_MESH_MAX_VERTICES > 0)
+        ? double(OVERVIEW_MESH_MAX_VERTICES) * mesh_vertex_bytes + double(OVERVIEW_MESH_MAX_BATCH_IDS) / 8.0
+        : 0.0;
+
+    // ===================================================================================================
     // 7. Octree update size and pools, sized together
     // ===================================================================================================
     // Everything else depends on the number of points of one octree update,
@@ -596,7 +657,8 @@ void OocSimLodSettings::init_default(){
         + NODES_PER_RESIDENT_NODE * node_bytes
         + 2.0 * sizeof(CIdAABB);   // updates cache (x 2 for its prefix scan), per cached node
 
-    const double fixed_memory = rendering_memory + node_ids_memory + exchange_memory + preview_memory + overview_memory;
+    const double fixed_memory = rendering_memory + node_ids_memory + exchange_memory + preview_memory + overview_memory
+        + overview_mesh_memory;
     const double update_point_bytes = batch_point_bytes
         + SPILLING_POINTS_PER_UPDATE_POINT * spilled_point_bytes
         + BACKLOG_VOXELS_PER_UPDATE_POINT * backlog_voxel_bytes;
@@ -684,6 +746,7 @@ void OocSimLodSettings::init_default(){
         "    - exchange            {}  ({} nodes)\n"
         "    - loader preview      {}\n"
         "    - loader overview     {}  ({} points)\n"
+        "    - overview surface    {}  ({} vertices)\n"
         "    - octree update       {}  ({} batches, {} spilling points, {} backlog voxels)\n"
         "    - pools               {}  (cache {} + transient {} nodes: {} chunks, {} occupancy maps + {} bricks, {} nodes)\n"
         "    planned {} | left for the reserve {}\n"
@@ -695,6 +758,7 @@ void OocSimLodSettings::init_default(){
         mb(exchange_memory), MAX_NB_NODES_TO_EXCHANGE,
         mb(preview_memory),
         mb(overview_memory), OVERVIEW_BUFFER_MAX_POINTS,
+        mb(overview_mesh_memory), OVERVIEW_MESH_MAX_VERTICES,
         mb(update_memory), MAX_BATCHES_PER_OCTREE_UPDATE, MAX_NB_SPILLING_POINTS, MAX_NB_BACKLOG_VOXELS,
         mb(pools_memory), LRU_UPDATES_CACHE_SIZE, transient, NB_ALLOCABLE_CHUNKS, NB_ALLOCABLE_GRIDS, NB_ALLOCABLE_OCCUPANCY_BRICKS, NB_ALLOCABLE_NODES,
         mb(planned), mb(DEVICE_AVAILABLE_MEMORY - planned),
@@ -856,6 +920,29 @@ void OocSimLodSettings::display(){
     println("    - MAX_LOAD_ATTEMPTS: {}", MAX_LOAD_ATTEMPTS);
     println("    - OVERVIEW_FALLBACK_STRIDE: {}", OVERVIEW_FALLBACK_STRIDE);
     println("    - OVERVIEW_BUFFER_MAX_POINTS: {}", OVERVIEW_BUFFER_MAX_POINTS);
+    {
+        constexpr const char* METHODS[] = {"none", "delaunay_xy", "immesh", "ball_pivoting", "auto_splats"};
+        constexpr const char* SMOOTHINGS[] = {"none", "laplacian", "weighted_laplacian", "gaussian_knn"};
+        println("    - OVERVIEW_MESH_METHOD: {}", METHODS[std::min<uint32_t>(OVERVIEW_MESH_METHOD, 4)]);
+        println("    - OVERVIEW_MESH_COLOR_SMOOTHING: {}", SMOOTHINGS[std::min<uint32_t>(OVERVIEW_MESH_COLOR_SMOOTHING, 3)]);
+    }
+    println("    - OVERVIEW_MESH_MAX_VERTICES: {}", OVERVIEW_MESH_MAX_VERTICES);
+    println("    - OVERVIEW_MESH_MAX_EDGE_FACTOR: {}", OVERVIEW_MESH_MAX_EDGE_FACTOR);
+    println("    - OVERVIEW_MESH_OUTLIER_FACTOR: {}", OVERVIEW_MESH_OUTLIER_FACTOR);
+    println("    - OVERVIEW_MESH_IMMESH_VOXEL_FACTOR: {}", OVERVIEW_MESH_IMMESH_VOXEL_FACTOR);
+    println("    - OVERVIEW_MESH_IMMESH_MAX_NEIGHBOURS: {}", OVERVIEW_MESH_IMMESH_MAX_NEIGHBOURS);
+    println("    - OVERVIEW_MESH_IMMESH_MAX_ANGLE: {}", OVERVIEW_MESH_IMMESH_MAX_ANGLE);
+    println("    - OVERVIEW_MESH_IMMESH_FILL_GAPS: {}", OVERVIEW_MESH_IMMESH_FILL_GAPS);
+    println("    - OVERVIEW_MESH_BALL_RADIUS_FACTOR: {}", OVERVIEW_MESH_BALL_RADIUS_FACTOR);
+    println("    - OVERVIEW_MESH_BALL_PASSES: {}", OVERVIEW_MESH_BALL_PASSES);
+    println("    - OVERVIEW_MESH_SPLAT_NEIGHBOURS: {}", OVERVIEW_MESH_SPLAT_NEIGHBOURS);
+    println("    - OVERVIEW_MESH_SPLAT_RADIUS_FACTOR: {}", OVERVIEW_MESH_SPLAT_RADIUS_FACTOR);
+    println("    - OVERVIEW_MESH_SPLAT_MAX_ANISOTROPY: {}", OVERVIEW_MESH_SPLAT_MAX_ANISOTROPY);
+    println("    - OVERVIEW_MESH_COLOR_ITERATIONS: {}", OVERVIEW_MESH_COLOR_ITERATIONS);
+    println("    - OVERVIEW_MESH_COLOR_NEIGHBOURS: {}", OVERVIEW_MESH_COLOR_NEIGHBOURS);
+    println("    - OVERVIEW_MESH_DEPTH_BIAS: {}", OVERVIEW_MESH_DEPTH_BIAS);
+    println("    - OVERVIEW_MESH_MAX_BATCH_IDS: {}", OVERVIEW_MESH_MAX_BATCH_IDS);
+    println("    - OVERVIEW_MESH_DRAW: {}", OVERVIEW_MESH_DRAW);
     println("    - OVERVIEW_FILL_ORDER: {}", OVERVIEW_FILL_ORDER == OVERVIEW_FILL_AS_DROPPED ? "as_dropped"
         : OVERVIEW_FILL_ORDER == OVERVIEW_FILL_CENTER_FIRST ? "center_first" : "shuffled");
     println("    - AUTO_FOCUS_ON_DROP: {}", AUTO_FOCUS_ON_DROP);

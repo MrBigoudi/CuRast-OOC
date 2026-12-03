@@ -1,8 +1,22 @@
 #include "loader.h"
+#include "overviewMesh.h"
+
+// The settings header is also compiled as device code: it can't include overviewMesh.h
+static_assert(OocSimLodSettings::OVERVIEW_MESH_NONE == OverviewMeshNone, "OVERVIEW_MESH_NONE");
+static_assert(OocSimLodSettings::OVERVIEW_MESH_DELAUNAY_XY == OverviewMeshDelaunayXY, "OVERVIEW_MESH_DELAUNAY_XY");
+static_assert(OocSimLodSettings::OVERVIEW_MESH_IMMESH == OverviewMeshImMesh, "OVERVIEW_MESH_IMMESH");
+static_assert(OocSimLodSettings::OVERVIEW_MESH_BALL_PIVOTING == OverviewMeshBallPivoting, "OVERVIEW_MESH_BALL_PIVOTING");
+static_assert(OocSimLodSettings::OVERVIEW_MESH_AUTO_SPLATS == OverviewMeshAutoSplats, "OVERVIEW_MESH_AUTO_SPLATS");
+static_assert(OocSimLodSettings::OVERVIEW_MESH_COLOR_NONE == OverviewColorNone, "OVERVIEW_MESH_COLOR_NONE");
+static_assert(OocSimLodSettings::OVERVIEW_MESH_COLOR_LAPLACIAN == OverviewColorLaplacian, "OVERVIEW_MESH_COLOR_LAPLACIAN");
+static_assert(OocSimLodSettings::OVERVIEW_MESH_COLOR_WEIGHTED_LAPLACIAN == OverviewColorWeightedLaplacian, "OVERVIEW_MESH_COLOR_WEIGHTED_LAPLACIAN");
+static_assert(OocSimLodSettings::OVERVIEW_MESH_COLOR_GAUSSIAN_KNN == OverviewColorGaussianKnn, "OVERVIEW_MESH_COLOR_GAUSSIAN_KNN");
+static_assert(OVERVIEW_SPLAT_FLAG == OVERVIEW_MESH_SPLAT_FLAG, "OVERVIEW_SPLAT_FLAG");
 
 #include <functional>
 #include <limits>
 #include <random>
+#include <unordered_map>
 
 #if defined(__linux__) || defined(__unix__)
 #include <fcntl.h>
@@ -129,6 +143,7 @@ void LoaderGpuVersion::init(){
     CURuntime::assertCudaSuccess(cuEventCreate(&eventLoadComplete, CU_EVENT_DISABLE_TIMING));
     initPreview();
     initOverview();
+    initMesh();
     autoFocusOnDrop = OocSimLodSettings::AUTO_FOCUS_ON_DROP;
     overviewFillOrder = OocSimLodSettings::OVERVIEW_FILL_ORDER;
     loadBatchesDuringOverview = OocSimLodSettings::LOAD_BATCHES_DURING_OVERVIEW;
@@ -159,6 +174,7 @@ void LoaderGpuVersion::destroy(){
     stopLoading();
     destroyPreview();
     destroyOverview();
+    destroyMesh();
 
     // The uploads and the readback in flight use the batches and the pinned status buffer
     CURuntime::assertCudaSuccess(cuStreamSynchronize(stream));
@@ -269,6 +285,9 @@ void LoaderGpuVersion::fetchFromDevice(){
 			}
 			if(!batch->is_overview){
 				nbPointsInserted.fetch_add(batch->count, std::memory_order_relaxed);
+				// The octree draws its points from now on: the triangles of the overview surface that
+				// only wait for it are no longer drawn
+				meshMarkInserted(batch->mesh_batch_id);
 			}
 		}
 	}
@@ -933,6 +952,708 @@ void LoaderGpuVersion::overviewRecordDrawn(){
 }
 
 
+
+
+/////////////////////////////////////////////////////////////////
+/////////////////////// OVERVIEW SURFACE ////////////////////////
+/////////////////////////////////////////////////////////////////
+
+/// Triangulation parameters of `method' (`OocSimLodSettings::OVERVIEW_MESH_*')
+static OverviewMeshParams loaderMeshParams(uint32_t method){
+    OverviewMeshParams params = {};
+    params.method = method;
+    params.max_edge_factor = OocSimLodSettings::OVERVIEW_MESH_MAX_EDGE_FACTOR;
+    params.outlier_factor = OocSimLodSettings::OVERVIEW_MESH_OUTLIER_FACTOR;
+    params.immesh_voxel_factor = OocSimLodSettings::OVERVIEW_MESH_IMMESH_VOXEL_FACTOR;
+    params.immesh_max_neighbours = OocSimLodSettings::OVERVIEW_MESH_IMMESH_MAX_NEIGHBOURS;
+    params.immesh_max_angle = OocSimLodSettings::OVERVIEW_MESH_IMMESH_MAX_ANGLE;
+    params.immesh_fill_gaps = OocSimLodSettings::OVERVIEW_MESH_IMMESH_FILL_GAPS;
+    params.ball_radius_factor = OocSimLodSettings::OVERVIEW_MESH_BALL_RADIUS_FACTOR;
+    params.ball_passes = OocSimLodSettings::OVERVIEW_MESH_BALL_PASSES;
+    params.splat_neighbours = OocSimLodSettings::OVERVIEW_MESH_SPLAT_NEIGHBOURS;
+    params.splat_radius_factor = OocSimLodSettings::OVERVIEW_MESH_SPLAT_RADIUS_FACTOR;
+    params.splat_max_anisotropy = OocSimLodSettings::OVERVIEW_MESH_SPLAT_MAX_ANISOTROPY;
+    return params;
+}
+
+/// Color smoothing parameters of `method' (`OocSimLodSettings::OVERVIEW_MESH_COLOR_*')
+static OverviewColorParams loaderColorParams(uint32_t method){
+    OverviewColorParams params = {};
+    params.method = method;
+    params.iterations = OocSimLodSettings::OVERVIEW_MESH_COLOR_ITERATIONS;
+    params.neighbours = OocSimLodSettings::OVERVIEW_MESH_COLOR_NEIGHBOURS;
+    return params;
+}
+
+/// The smoothing uses the triangles (they change: the colors are smoothed again)
+static bool loaderColorUsesTriangles(uint32_t method){
+    return method == OverviewColorLaplacian || method == OverviewColorWeightedLaplacian;
+}
+
+/// Record of the triangle buffer from a record of a file (`local': indices into the file's points; a
+/// splat record has only its first word as an index, see `OVERVIEW_SPLAT_FLAG') whose first vertex is
+/// `vertex_base'
+static COverviewMeshTriangle loaderMeshRecord(const uint32_t* local, uint32_t vertex_base){
+    COverviewMeshTriangle record = {};
+    if(local[0] & OVERVIEW_SPLAT_FLAG){
+        record.vertices[0] = ((local[0] & ~OVERVIEW_SPLAT_FLAG) + vertex_base) | OVERVIEW_SPLAT_FLAG;
+        record.vertices[1] = local[1];
+        record.vertices[2] = local[2];
+    } else {
+        for(uint32_t i = 0; i < 3; i++){ record.vertices[i] = vertex_base + local[i]; }
+    }
+    return record;
+}
+
+/// A rebuild of the overview surface with one method (see `LoaderGpuVersion::meshStartRemesh'): inputs
+/// copied by the main thread, outputs written by the job thread, read by the main thread once `is_done'
+struct LoaderMeshRemeshJob {
+    /// A file to triangulate again
+    struct File {
+        uint32_t drop_id = 0;
+        uint32_t file = 0;                    // index in `LoaderMeshDrop::files'
+        std::vector<glm::vec3> positions = {};
+        OverviewFileMesh mesh = {};           // output
+    };
+    /// A file of a drop whose seams are made again: its seam points come from `files[remeshed]' if it
+    /// is triangulated again, from the copy otherwise
+    struct SeamFile {
+        uint32_t vertex_base = 0;
+        int64_t remeshed = -1;
+        float edge_scale = 0.0f;
+        std::vector<uint32_t> seam_points = {};
+        std::vector<glm::vec3> seam_positions = {};
+    };
+    /// The seams of an ended drop
+    struct Seams {
+        uint32_t drop_id = 0;
+        std::vector<SeamFile> files = {};
+        std::vector<uint32_t> triangles = {};     // output: global vertex indices
+    };
+    /// A file of a drop whose colors are smoothed again
+    struct ColorFile {
+        uint32_t vertex_base = 0;
+        std::vector<glm::vec3> positions = {};
+        std::vector<uint32_t> colors = {};        // of its chunk points
+        int64_t remeshed = -1;                    // its triangles: `files[remeshed]' or `triangles'
+        std::vector<uint32_t> triangles = {};     // current records (global indices; laplacians only)
+        std::vector<uint32_t> smoothed = {};      // output
+    };
+    /// The colors of an ended drop
+    struct Colors {
+        uint32_t drop_id = 0;
+        std::vector<ColorFile> files = {};
+        int64_t seams = -1;                       // its seams: `seams[this]' or `seam_triangles'
+        std::vector<uint32_t> seam_triangles = {};
+    };
+    uint32_t method = 0;
+    uint32_t color_method = 0;
+    OverviewMeshParams params = {};
+    OverviewColorParams color_params = {};
+    std::vector<File> files = {};
+    std::vector<Seams> seams = {};
+    std::vector<Colors> colors = {};
+    std::atomic<bool> is_done{false};
+
+    /// Job thread: everything (the files on every core, then the seams)
+    void run(){
+        // Out of memory anywhere: no triangle at all (an empty result still replaces the old method)
+        std::atomic<bool> has_failed{false};
+        const auto parallel_for = [&](size_t count, auto func){
+            const size_t nb_threads = std::min<size_t>(count, std::max(1u, std::thread::hardware_concurrency()));
+            std::atomic<size_t> next{0};
+            const auto work = [&](){
+                for(size_t k = next++; k < count; k = next++){
+                    try { func(k); } catch(...){ has_failed = true; }
+                }
+            };
+            std::vector<std::thread> threads = {};
+            try {
+                for(size_t t = 1; t < nb_threads; t++){ threads.emplace_back(work); }
+            } catch(...){}   // fewer threads
+            work();
+            for(std::thread& thread : threads){ thread.join(); }
+        };
+        parallel_for(files.size(), [&](size_t k){
+            files[k].mesh = overviewMeshTriangulateFile(files[k].positions, params);
+        });
+        parallel_for(seams.size(), [&](size_t k){
+            Seams& drop = seams[k];
+            std::vector<OverviewSeamVertex> vertices = {};
+            std::vector<float> edge_scales(drop.files.size(), 0.0f);
+            for(uint32_t group = 0; group < drop.files.size(); group++){
+                const SeamFile& file = drop.files[group];
+                if(file.remeshed >= 0){
+                    const File& remeshed = files[size_t(file.remeshed)];
+                    edge_scales[group] = remeshed.mesh.edge_scale;
+                    for(const uint32_t point : remeshed.mesh.boundary){
+                        vertices.push_back({remeshed.positions[point], group, file.vertex_base + point});
+                    }
+                } else {
+                    edge_scales[group] = file.edge_scale;
+                    for(size_t p = 0; p < file.seam_points.size(); p++){
+                        vertices.push_back({file.seam_positions[p], group, file.vertex_base + file.seam_points[p]});
+                    }
+                }
+            }
+            drop.triangles = overviewMeshTriangulateSeams(vertices, edge_scales, params);
+        });
+        // Colors, once the triangles are known: the drop's vertices, file after file, local indices
+        parallel_for(colors.size(), [&](size_t k){
+            Colors& drop = colors[k];
+            std::vector<glm::vec3> positions = {};
+            std::vector<uint32_t> values = {};
+            std::vector<uint32_t> offsets = {};       // first local index of every file
+            for(const ColorFile& file : drop.files){
+                offsets.push_back(static_cast<uint32_t>(positions.size()));
+                positions.insert(positions.end(), file.positions.begin(), file.positions.end());
+                values.insert(values.end(), file.colors.begin(), file.colors.end());
+            }
+            std::vector<uint32_t> triangles = {};
+            if(loaderColorUsesTriangles(color_method)){
+                // Global vertex index -> local index (the files' ranges, sorted)
+                std::vector<std::pair<uint32_t, uint32_t>> ranges = {};   // vertex base, file
+                for(uint32_t f = 0; f < drop.files.size(); f++){ ranges.push_back({drop.files[f].vertex_base, f}); }
+                std::sort(ranges.begin(), ranges.end());
+                const auto to_local = [&](uint32_t global, uint32_t& local){
+                    auto it = std::upper_bound(ranges.begin(), ranges.end(), std::make_pair(global, std::numeric_limits<uint32_t>::max()));
+                    if(it == ranges.begin()){ return false; }
+                    --it;
+                    const ColorFile& file = drop.files[it->second];
+                    if(global - file.vertex_base >= file.positions.size()){ return false; }
+                    local = offsets[it->second] + (global - file.vertex_base);
+                    return true;
+                };
+                const auto add_global = [&](const std::vector<uint32_t>& records){
+                    for(size_t t = 0; t + 2 < records.size(); t += 3){
+                        if(records[t] & OVERVIEW_SPLAT_FLAG){ continue; }
+                        uint32_t a = 0, b = 0, c = 0;
+                        if(to_local(records[t], a) && to_local(records[t + 1], b) && to_local(records[t + 2], c)){ triangles.insert(triangles.end(), {a, b, c}); }
+                    }
+                };
+                for(uint32_t f = 0; f < drop.files.size(); f++){
+                    const ColorFile& file = drop.files[f];
+                    if(file.remeshed < 0){ add_global(file.triangles); continue; }
+                    const std::vector<uint32_t>& local = files[size_t(file.remeshed)].mesh.triangles;
+                    for(size_t t = 0; t + 2 < local.size(); t += 3){
+                        if(local[t] & OVERVIEW_SPLAT_FLAG){ continue; }
+                        triangles.insert(triangles.end(), {offsets[f] + local[t], offsets[f] + local[t + 1], offsets[f] + local[t + 2]});
+                    }
+                }
+                add_global(drop.seams >= 0 ? seams[size_t(drop.seams)].triangles : drop.seam_triangles);
+            }
+            overviewMeshSmoothColors(positions, values, triangles, color_params);
+            for(uint32_t f = 0; f < drop.files.size(); f++){
+                ColorFile& file = drop.files[f];
+                file.smoothed.assign(values.begin() + offsets[f], values.begin() + offsets[f] + file.colors.size());
+            }
+        });
+        if(has_failed){
+            for(File& file : files){ file.mesh = {}; }
+            for(Seams& drop : seams){ drop.triangles = {}; }
+            // The colors of the chunk points
+            for(Colors& drop : colors){ for(ColorFile& file : drop.files){ file.smoothed = file.colors; } }
+        }
+        is_done = true;
+    }
+};
+
+void LoaderGpuVersion::initMesh(){
+    drawOverviewMesh = OocSimLodSettings::OVERVIEW_MESH_DRAW;
+    overviewMeshMethod = OocSimLodSettings::OVERVIEW_MESH_METHOD;
+    overviewMeshColorSmoothing = OocSimLodSettings::OVERVIEW_MESH_COLOR_SMOOTHING;
+    // No surface: nothing is allocated (the toolbar can't switch it on then)
+    if(OocSimLodSettings::OVERVIEW_MESH_METHOD == OocSimLodSettings::OVERVIEW_MESH_NONE){ return; }
+    // Vertex indices and triangle counts are 32-bit (`OVERVIEW_MESH_NO_BATCH' is never a valid index), the
+    // vertex indices below `OVERVIEW_SPLAT_FLAG' (the splat records)
+    constexpr uint64_t MAX_ELEMENTS = 0x7FFF'0000ull;
+    meshVertexCapacity = std::min<uint64_t>(OocSimLodSettings::OVERVIEW_MESH_MAX_VERTICES, MAX_ELEMENTS);
+    if(meshVertexCapacity == 0){ return; }
+    meshTriangleCapacity = std::min<uint64_t>(MAX_ELEMENTS,
+        uint64_t(std::ceil(double(meshVertexCapacity) * OocSimLodSettings::OVERVIEW_MESH_TRIANGLES_PER_VERTEX)));
+    // Whole 32-bit words, at least one
+    meshBatchIdCapacity = static_cast<uint32_t>(std::clamp<uint64_t>(
+        (uint64_t(OocSimLodSettings::OVERVIEW_MESH_MAX_BATCH_IDS) + 31) / 32 * 32, 32, 0xFFFF'FFE0ull));
+    const uint64_t nb_words = meshBatchIdCapacity / 32;
+
+    CUdeviceptr device_vertices = 0;
+    CUdeviceptr device_triangles = 0;
+    CUdeviceptr device_bits = 0;
+    CURuntime::assertCudaSuccess(cuMemAlloc(&device_vertices, meshVertexCapacity * sizeof(COverviewMeshVertex)));
+    CURuntime::assertCudaSuccess(cuMemAlloc(&device_triangles, meshTriangleCapacity * sizeof(COverviewMeshTriangle)));
+    CURuntime::assertCudaSuccess(cuMemAlloc(&device_bits, nb_words * sizeof(uint32_t)));
+    CURuntime::assertCudaSuccess(cuMemsetD32(device_bits, 0, nb_words));
+    void* pinned_vertices = nullptr;
+    void* pinned_triangles = nullptr;
+    void* pinned_bits = nullptr;
+    CURuntime::assertCudaSuccess(cuMemAllocHost(&pinned_vertices, meshVertexCapacity * sizeof(COverviewMeshVertex)));
+    CURuntime::assertCudaSuccess(cuMemAllocHost(&pinned_triangles, meshTriangleCapacity * sizeof(COverviewMeshTriangle)));
+    CURuntime::assertCudaSuccess(cuMemAllocHost(&pinned_bits, nb_words * sizeof(uint32_t)));
+    CURuntime::assertCudaSuccess(cuStreamCreate(&meshStream, CU_STREAM_NON_BLOCKING));
+    CURuntime::assertCudaSuccess(cuEventCreate(&meshUploadEvent, CU_EVENT_DISABLE_TIMING));
+    CURuntime::assertCudaSuccess(cuEventCreate(&meshDrawnEvent, CU_EVENT_DISABLE_TIMING));
+
+    meshDeviceVertices = reinterpret_cast<COverviewMeshVertex*>(device_vertices);
+    meshDeviceTriangles = reinterpret_cast<COverviewMeshTriangle*>(device_triangles);
+    meshDeviceBits = reinterpret_cast<uint32_t*>(device_bits);
+    meshPinnedBits = reinterpret_cast<uint32_t*>(pinned_bits);
+    meshInsertedBits = std::vector<uint32_t>(nb_words, 0);
+    meshBitsDirtyBegin = 0;
+    meshBitsDirtyEnd = 0;
+    meshVerticesUploaded = 0;
+    meshTrianglesUploaded = 0;
+    meshVerticesUploadEnd = 0;
+    meshTrianglesUploadEnd = 0;
+    isMeshUploadInFlight = false;
+
+    std::lock_guard<std::mutex> lock(meshMtx);
+    meshPinnedVertices = reinterpret_cast<COverviewMeshVertex*>(pinned_vertices);
+    meshPinnedTriangles = reinterpret_cast<COverviewMeshTriangle*>(pinned_triangles);
+    meshVerticesWritten = 0;
+    meshTrianglesWritten = 0;
+    meshDrops.clear();
+}
+
+void LoaderGpuVersion::destroyMesh(){
+    if(!meshDeviceVertices){ return; }
+    CURuntime::assertCudaSuccess(cuStreamSynchronize(meshStream));
+    COverviewMeshVertex* pinned_vertices = nullptr;
+    COverviewMeshTriangle* pinned_triangles = nullptr;
+    {
+        // A drop thread may still be triangulating files: it finds no buffer from now on
+        std::lock_guard<std::mutex> lock(meshMtx);
+        pinned_vertices = meshPinnedVertices;
+        pinned_triangles = meshPinnedTriangles;
+        meshPinnedVertices = nullptr;
+        meshPinnedTriangles = nullptr;
+        meshDrops.clear();
+        meshRemeshJob = nullptr;    // a job still running only holds its own data
+        meshVerticesWritten = 0;
+        meshTrianglesWritten = 0;
+    }
+    CURuntime::assertCudaSuccess(cuEventDestroy(meshUploadEvent));
+    CURuntime::assertCudaSuccess(cuEventDestroy(meshDrawnEvent));
+    CURuntime::assertCudaSuccess(cuStreamDestroy(meshStream));
+    CURuntime::assertCudaSuccess(cuMemFreeHost(pinned_vertices));
+    CURuntime::assertCudaSuccess(cuMemFreeHost(pinned_triangles));
+    CURuntime::assertCudaSuccess(cuMemFreeHost(meshPinnedBits));
+    CURuntime::assertCudaSuccess(cuMemFree(reinterpret_cast<CUdeviceptr>(meshDeviceVertices)));
+    CURuntime::assertCudaSuccess(cuMemFree(reinterpret_cast<CUdeviceptr>(meshDeviceTriangles)));
+    CURuntime::assertCudaSuccess(cuMemFree(reinterpret_cast<CUdeviceptr>(meshDeviceBits)));
+    meshDeviceVertices = nullptr;
+    meshDeviceTriangles = nullptr;
+    meshDeviceBits = nullptr;
+    meshPinnedBits = nullptr;
+    meshInsertedBits = {};
+    meshVertexCapacity = 0;
+    meshTriangleCapacity = 0;
+    meshBatchIdCapacity = 0;
+    isMeshUploadInFlight = false;
+}
+
+uint32_t LoaderGpuVersion::meshReserveBatchIds(uint64_t nb_batches){
+    // Under the lock, like every entry point of the drop threads (`destroyMesh' may run meanwhile at exit)
+    std::lock_guard<std::mutex> lock(meshMtx);
+    if(!meshPinnedVertices || meshBatchIdCapacity == 0 || nb_batches == 0){ return OVERVIEW_MESH_NO_BATCH; }
+    // 64-bit counter: never wraps around, the ids beyond the capacity are simply not given
+    const uint64_t base = meshNextBatchId.fetch_add(nb_batches);
+    if(base + nb_batches > meshBatchIdCapacity){ return OVERVIEW_MESH_NO_BATCH; }
+    return static_cast<uint32_t>(base);
+}
+
+uint32_t LoaderGpuVersion::meshBeginDrop(){
+    std::lock_guard<std::mutex> lock(meshMtx);
+    if(!meshPinnedVertices){ return 0; }
+    LoaderMeshDrop drop = {};
+    drop.id = meshNextDropId++;
+    meshDrops.push_back(drop);
+    return drop.id;
+}
+
+bool LoaderGpuVersion::meshAppendFile(uint32_t drop_id, const std::vector<CPoint>& samples, uint64_t stride,
+    uint32_t batch_id_base, uint64_t nb_file_batches, uint32_t method, OverviewFileMesh&& mesh
+){
+    if(drop_id == 0 || samples.empty()){ return false; }
+    const bool has_batch_ids = batch_id_base != OVERVIEW_MESH_NO_BATCH && stride > 0 && nb_file_batches > 0;
+    const uint64_t batch_size = std::max<uint64_t>(1, OocSimLodSettings::MAX_POINTS_PER_BATCHES);
+
+    std::lock_guard<std::mutex> lock(meshMtx);
+    if(!meshPinnedVertices){ return false; }
+    LoaderMeshDrop* drop = nullptr;
+    for(LoaderMeshDrop& candidate : meshDrops){
+        if(candidate.id == drop_id){ drop = &candidate; break; }
+    }
+    if(!drop){ return false; }
+
+    // All or nothing: a file is drawn entirely or not at all. Its vertices are appended even without
+    // triangles (method none, or a triangulation that failed): a switch of the method rebuilds them
+    const uint64_t nb_triangles = mesh.triangles.size() / 3;
+    if(meshVerticesWritten + samples.size() > meshVertexCapacity
+        || meshTrianglesWritten + nb_triangles > meshTriangleCapacity
+    ){ return false; }
+
+    // Append-only: the main thread uploads [uploaded, written), never what is written here
+    const uint32_t base = static_cast<uint32_t>(meshVerticesWritten);
+    for(uint64_t k = 0; k < samples.size(); k++){
+        COverviewMeshVertex& vertex = meshPinnedVertices[base + k];
+        vertex.position = samples[k].position;
+        vertex.color = samples[k].color;
+        // Chunk point k is point k x stride of the file: in the regular batch starting at the multiple of
+        // MAX_POINTS_PER_BATCHES below it (see `loaderCreateFileBatches')
+        const uint64_t batch = (k * stride) / batch_size;
+        vertex.batch_id = (has_batch_ids && batch < nb_file_batches)
+            ? batch_id_base + static_cast<uint32_t>(batch)
+            : OVERVIEW_MESH_NO_BATCH;
+    }
+    for(uint64_t t = 0; t < nb_triangles; t++){
+        meshPinnedTriangles[meshTrianglesWritten + t] = loaderMeshRecord(&mesh.triangles[3 * t], base);
+    }
+
+    LoaderMeshFile file = {};
+    file.vertex_base = base;
+    file.nb_vertices = static_cast<uint32_t>(samples.size());
+    file.triangle_begin = static_cast<uint32_t>(meshTrianglesWritten);
+    file.nb_triangles = static_cast<uint32_t>(nb_triangles);
+    file.method = method;
+    file.edge_scale = mesh.edge_scale;
+    file.seam_points = std::move(mesh.boundary);
+    file.colors.resize(samples.size());
+    for(uint64_t k = 0; k < samples.size(); k++){ file.colors[k] = samples[k].color; }
+    drop->files.push_back(std::move(file));
+    meshVerticesWritten += samples.size();
+    meshTrianglesWritten += nb_triangles;
+
+    if(has_batch_ids){
+        drop->ranges.push_back({batch_id_base, batch_id_base + static_cast<uint32_t>(nb_file_batches)});
+    } else {
+        drop->is_permanent = true;
+    }
+    return true;
+}
+
+void LoaderGpuVersion::meshEndDrop(uint32_t drop_id){
+    if(drop_id == 0){ return; }
+    std::lock_guard<std::mutex> lock(meshMtx);
+    for(LoaderMeshDrop& drop : meshDrops){
+        if(drop.id == drop_id){ drop.is_ended = true; return; }
+    }
+}
+
+void LoaderGpuVersion::meshStartRemesh(){
+    if(meshRemeshJob || !meshPinnedVertices){ return; }
+    const uint32_t method = overviewMeshMethod.load();
+    const uint32_t color_method = overviewMeshColorSmoothing.load();
+    // Anything to do? (every frame: no allocation when not)
+    bool has_work = false;
+    for(const LoaderMeshDrop& drop : meshDrops){
+        has_work = has_work || (drop.is_ended && (drop.seam_method != method || drop.color_method != color_method));
+        for(const LoaderMeshFile& file : drop.files){ has_work = has_work || (file.method != method); }
+        if(has_work){ break; }
+    }
+    if(!has_work){ return; }
+    std::shared_ptr<LoaderMeshRemeshJob> job = std::make_shared<LoaderMeshRemeshJob>();
+    // The current records of [begin, begin + count) (global indices)
+    const auto current_records = [&](uint32_t begin, uint32_t count){
+        std::vector<uint32_t> records(3 * size_t(count));
+        for(uint32_t t = 0; t < count; t++){
+            for(uint32_t i = 0; i < 3; i++){ records[3 * size_t(t) + i] = meshPinnedTriangles[begin + t].vertices[i]; }
+        }
+        return records;
+    };
+    for(const LoaderMeshDrop& drop : meshDrops){
+        const size_t first_file = job->files.size();
+        for(uint32_t f = 0; f < drop.files.size(); f++){
+            const LoaderMeshFile& file = drop.files[f];
+            if(file.method == method){ continue; }
+            LoaderMeshRemeshJob::File work = {};
+            work.drop_id = drop.id;
+            work.file = f;
+            // The vertices of a drawn file are never written again before the buffers start from 0,
+            // which they don't while the job exists
+            work.positions.resize(file.nb_vertices);
+            for(uint32_t k = 0; k < file.nb_vertices; k++){ work.positions[k] = meshPinnedVertices[file.vertex_base + k].position; }
+            job->files.push_back(std::move(work));
+        }
+        const bool has_remeshed_files = job->files.size() > first_file;
+        if(!drop.is_ended){ continue; }
+
+        // Seams
+        const bool has_new_seams = drop.seam_method != method || has_remeshed_files;
+        if(has_new_seams){
+            LoaderMeshRemeshJob::Seams seams = {};
+            seams.drop_id = drop.id;
+            size_t remeshed = first_file;
+            for(uint32_t f = 0; f < drop.files.size(); f++){
+                const LoaderMeshFile& file = drop.files[f];
+                LoaderMeshRemeshJob::SeamFile seam_file = {};
+                seam_file.vertex_base = file.vertex_base;
+                if(file.method != method){
+                    seam_file.remeshed = static_cast<int64_t>(remeshed++);
+                } else {
+                    seam_file.edge_scale = file.edge_scale;
+                    seam_file.seam_points = file.seam_points;
+                    seam_file.seam_positions.resize(file.seam_points.size());
+                    for(size_t p = 0; p < file.seam_points.size(); p++){
+                        seam_file.seam_positions[p] = meshPinnedVertices[file.vertex_base + file.seam_points[p]].position;
+                    }
+                }
+                seams.files.push_back(std::move(seam_file));
+            }
+            job->seams.push_back(std::move(seams));
+        }
+
+        // Colors: another smoothing, or new triangles under a laplacian
+        const bool uses_triangles = loaderColorUsesTriangles(color_method);
+        if(drop.color_method == color_method && !(uses_triangles && has_new_seams)){ continue; }
+        LoaderMeshRemeshJob::Colors colors = {};
+        colors.drop_id = drop.id;
+        size_t remeshed = first_file;
+        for(uint32_t f = 0; f < drop.files.size(); f++){
+            const LoaderMeshFile& file = drop.files[f];
+            LoaderMeshRemeshJob::ColorFile color_file = {};
+            color_file.vertex_base = file.vertex_base;
+            color_file.colors = file.colors;
+            color_file.positions.resize(file.nb_vertices);
+            for(uint32_t k = 0; k < file.nb_vertices; k++){ color_file.positions[k] = meshPinnedVertices[file.vertex_base + k].position; }
+            if(file.method != method){
+                color_file.remeshed = static_cast<int64_t>(remeshed++);
+            } else if(uses_triangles){
+                color_file.triangles = current_records(file.triangle_begin, file.nb_triangles);
+            }
+            colors.files.push_back(std::move(color_file));
+        }
+        if(has_new_seams){
+            colors.seams = static_cast<int64_t>(job->seams.size() - 1);
+        } else if(uses_triangles && drop.seam_method != LOADER_MESH_NO_SEAMS){
+            colors.seam_triangles = current_records(drop.seam_triangle_begin, drop.nb_seam_triangles);
+        }
+        job->colors.push_back(std::move(colors));
+    }
+    job->method = method;
+    job->color_method = color_method;
+    job->params = loaderMeshParams(method);
+    job->color_params = loaderColorParams(color_method);
+    // Detached: the job owns its data (shared), it outlives `destroyMesh' harmlessly. No thread
+    // available: tried again next frame
+    try {
+        std::thread([job](){ job->run(); }).detach();
+        meshRemeshJob = job;
+    } catch(...){}
+}
+
+void LoaderGpuVersion::meshApplyRemesh(LoaderMeshRemeshJob& job){
+    std::unordered_map<uint64_t, LoaderMeshRemeshJob::File*> files = {};
+    for(LoaderMeshRemeshJob::File& file : job.files){ files[(uint64_t(file.drop_id) << 32) | file.file] = &file; }
+    std::unordered_map<uint32_t, LoaderMeshRemeshJob::Seams*> seams = {};
+    for(LoaderMeshRemeshJob::Seams& drop : job.seams){ seams[drop.drop_id] = &drop; }
+
+    // The triangle buffer again, drop after drop (the retired drops are left out: nothing of them is
+    // drawn anymore): the triangles of the job for its files and seams, the current ones otherwise.
+    // What doesn't fit anymore (a method making more triangles) gets none, file by file
+    std::vector<COverviewMeshTriangle> rebuilt = {};
+    rebuilt.reserve(meshTrianglesWritten);
+    const auto append = [&](uint32_t& begin, uint32_t& count, auto&& write, uint64_t nb_triangles){
+        begin = static_cast<uint32_t>(rebuilt.size());
+        count = 0;
+        if(rebuilt.size() + nb_triangles > meshTriangleCapacity){ return; }
+        write();
+        count = static_cast<uint32_t>(nb_triangles);
+    };
+    const auto append_current = [&](uint32_t& begin, uint32_t& count){
+        const uint32_t old_begin = begin;
+        const uint32_t old_count = count;
+        append(begin, count, [&](){
+            rebuilt.insert(rebuilt.end(), meshPinnedTriangles + old_begin, meshPinnedTriangles + old_begin + old_count);
+        }, old_count);
+    };
+    const auto append_new = [&](uint32_t& begin, uint32_t& count, const std::vector<uint32_t>& triangles, uint32_t vertex_base){
+        append(begin, count, [&](){
+            for(size_t t = 0; t + 2 < triangles.size(); t += 3){ rebuilt.push_back(loaderMeshRecord(&triangles[t], vertex_base)); }
+        }, triangles.size() / 3);
+    };
+    for(LoaderMeshDrop& drop : meshDrops){
+        for(uint32_t f = 0; f < drop.files.size(); f++){
+            LoaderMeshFile& file = drop.files[f];
+            const auto it = files.find((uint64_t(drop.id) << 32) | f);
+            if(it == files.end()){
+                append_current(file.triangle_begin, file.nb_triangles);
+                continue;
+            }
+            OverviewFileMesh& mesh = it->second->mesh;
+            append_new(file.triangle_begin, file.nb_triangles, mesh.triangles, file.vertex_base);
+            file.method = job.method;
+            file.edge_scale = mesh.edge_scale;
+            file.seam_points = std::move(mesh.boundary);
+        }
+        const auto it = seams.find(drop.id);
+        if(it == seams.end()){
+            if(drop.seam_method != LOADER_MESH_NO_SEAMS){ append_current(drop.seam_triangle_begin, drop.nb_seam_triangles); }
+            continue;
+        }
+        append_new(drop.seam_triangle_begin, drop.nb_seam_triangles, it->second->triangles, 0);
+        drop.seam_method = job.method;
+    }
+
+    // Uploaded again from 0 (the upload waits for the draws reading the old triangles: `meshDrawnEvent');
+    // nothing is drawn until it is complete. Not when nothing changed (a job of colors only)
+    if(!job.files.empty() || !job.seams.empty()){
+        if(!rebuilt.empty()){ std::memcpy(meshPinnedTriangles, rebuilt.data(), rebuilt.size() * sizeof(COverviewMeshTriangle)); }
+        meshTrianglesWritten = rebuilt.size();
+        meshTrianglesUploaded = 0;
+        meshTrianglesUploadEnd = 0;
+    }
+
+    // Colors of the vertices of the drops (still drawn), uploaded again: only the colors change, the
+    // draws meanwhile read the old or the new color of a vertex
+    bool has_new_colors = false;
+    for(LoaderMeshRemeshJob::Colors& colors : job.colors){
+        for(LoaderMeshDrop& drop : meshDrops){
+            if(drop.id != colors.drop_id){ continue; }
+            if(drop.files.size() == colors.files.size()){
+                for(size_t f = 0; f < drop.files.size(); f++){
+                    const LoaderMeshFile& file = drop.files[f];
+                    const std::vector<uint32_t>& smoothed = colors.files[f].smoothed;
+                    if(smoothed.size() != file.nb_vertices){ continue; }
+                    for(uint32_t k = 0; k < file.nb_vertices; k++){ meshPinnedVertices[file.vertex_base + k].color = smoothed[k]; }
+                }
+                has_new_colors = true;
+            }
+            drop.color_method = job.color_method;
+            break;
+        }
+    }
+    if(has_new_colors){
+        meshVerticesUploaded = 0;
+        meshVerticesUploadEnd = 0;
+    }
+}
+
+void LoaderGpuVersion::meshMarkInserted(uint32_t batch_id){
+    if(batch_id == OVERVIEW_MESH_NO_BATCH || batch_id >= meshBatchIdCapacity){ return; }
+    const uint32_t word = batch_id >> 5;
+    meshInsertedBits[word] |= (1u << (batch_id & 31u));
+    if(meshBitsDirtyBegin == meshBitsDirtyEnd){
+        meshBitsDirtyBegin = word;
+        meshBitsDirtyEnd = word + 1;
+    } else {
+        meshBitsDirtyBegin = std::min(meshBitsDirtyBegin, word);
+        meshBitsDirtyEnd = std::max(meshBitsDirtyEnd, word + 1);
+    }
+}
+
+void LoaderGpuVersion::updateMesh(){
+    if(!meshDeviceVertices){ return; }
+
+    // 1. The upload in flight is complete: its triangles are drawn from now on
+    if(isMeshUploadInFlight){
+        const CUresult res = cuEventQuery(meshUploadEvent);
+        if(res != CUDA_ERROR_NOT_READY){
+            CURuntime::assertCudaSuccess(res);
+            isMeshUploadInFlight = false;
+            meshVerticesUploaded = meshVerticesUploadEnd;
+            meshTrianglesUploaded = meshTrianglesUploadEnd;
+        }
+    }
+
+    uint64_t vertices_written = 0;
+    uint64_t triangles_written = 0;
+    {
+        std::lock_guard<std::mutex> lock(meshMtx);
+
+        // 2. A rebuild is finished: its triangles and colors replace the current ones (not while an
+        //    upload reads the pinned buffers), unless the method or the smoothing was switched again
+        //    meanwhile (wasted: the next job makes the new ones)
+        if(meshRemeshJob && meshRemeshJob->is_done.load() && !isMeshUploadInFlight){
+            if(meshRemeshJob->method == overviewMeshMethod.load() && meshRemeshJob->color_method == overviewMeshColorSmoothing.load()){
+                meshApplyRemesh(*meshRemeshJob);
+            }
+            meshRemeshJob = nullptr;
+        }
+
+        // 3. Retire the drops whose regular batches are all inserted (`fetchFromDevice' set their bits
+        //    just before): the octree draws all of them, none of their triangles is drawn anymore
+        auto is_inserted = [](uint32_t id){ return ((meshInsertedBits[id >> 5] >> (id & 31u)) & 1u) != 0; };
+        std::erase_if(meshDrops, [&](LoaderMeshDrop& drop){
+            if(!drop.is_ended || drop.is_permanent){ return false; }
+            bool is_complete = true;
+            for(LoaderMeshBatchRange& range : drop.ranges){
+                while(range.next < range.end && is_inserted(range.next)){ range.next++; }
+                is_complete = is_complete && (range.next == range.end);
+            }
+            return is_complete;
+        });
+
+        // 4. Every drop retired: the buffers start again from 0 (nothing of them is drawn anymore; the
+        //    next upload waits for the draws still in flight, see `meshDrawnEvent'). Not while a rebuild
+        //    job exists (it would apply triangles of the old vertices)
+        if(meshDrops.empty() && !isMeshUploadInFlight && !meshRemeshJob && (meshVerticesWritten > 0 || meshTrianglesWritten > 0)){
+            meshVerticesWritten = 0;
+            meshTrianglesWritten = 0;
+            meshVerticesUploaded = 0;
+            meshTrianglesUploaded = 0;
+            meshVerticesUploadEnd = 0;
+            meshTrianglesUploadEnd = 0;
+        }
+
+        // 5. Files or seams without triangles of the current method: a rebuild job
+        meshStartRemesh();
+
+        vertices_written = meshVerticesWritten;
+        triangles_written = meshTrianglesWritten;
+    }
+
+    // 6. Upload what was appended since the last upload, and the inserted batches (one copy in flight
+    //    at a time: the pinned bits are only written while none is)
+    const bool are_bits_dirty = meshBitsDirtyBegin < meshBitsDirtyEnd;
+    if(isMeshUploadInFlight || (vertices_written <= meshVerticesUploaded && triangles_written <= meshTrianglesUploaded && !are_bits_dirty)){
+        return;
+    }
+    CURuntime::assertCudaSuccess(cuStreamWaitEvent(meshStream, meshDrawnEvent, 0));
+    if(vertices_written > meshVerticesUploaded){
+        CURuntime::assertCudaSuccess(cuMemcpyHtoDAsync(
+            reinterpret_cast<CUdeviceptr>(meshDeviceVertices + meshVerticesUploaded),
+            meshPinnedVertices + meshVerticesUploaded,
+            (vertices_written - meshVerticesUploaded) * sizeof(COverviewMeshVertex),
+            meshStream
+        ));
+    }
+    if(triangles_written > meshTrianglesUploaded){
+        CURuntime::assertCudaSuccess(cuMemcpyHtoDAsync(
+            reinterpret_cast<CUdeviceptr>(meshDeviceTriangles + meshTrianglesUploaded),
+            meshPinnedTriangles + meshTrianglesUploaded,
+            (triangles_written - meshTrianglesUploaded) * sizeof(COverviewMeshTriangle),
+            meshStream
+        ));
+    }
+    if(are_bits_dirty){
+        const uint32_t begin = meshBitsDirtyBegin;
+        const uint32_t nb_words = meshBitsDirtyEnd - meshBitsDirtyBegin;
+        std::memcpy(meshPinnedBits + begin, meshInsertedBits.data() + begin, nb_words * sizeof(uint32_t));
+        CURuntime::assertCudaSuccess(cuMemcpyHtoDAsync(
+            reinterpret_cast<CUdeviceptr>(meshDeviceBits + begin), meshPinnedBits + begin,
+            nb_words * sizeof(uint32_t), meshStream
+        ));
+        meshBitsDirtyBegin = 0;
+        meshBitsDirtyEnd = 0;
+    }
+    CURuntime::assertCudaSuccess(cuEventRecord(meshUploadEvent, meshStream));
+    meshVerticesUploadEnd = vertices_written;
+    meshTrianglesUploadEnd = triangles_written;
+    isMeshUploadInFlight = true;
+}
+
+uint32_t LoaderGpuVersion::meshDrawCount(){
+    if(!meshDeviceVertices || !drawOverviewMesh){ return 0; }
+    return static_cast<uint32_t>(meshTrianglesUploaded);
+}
+
+void LoaderGpuVersion::meshRecordDrawn(){
+    if(!meshDeviceVertices){ return; }
+    // Same stream as the draws (the default stream)
+    CURuntime::assertCudaSuccess(cuEventRecord(meshDrawnEvent, 0));
+}
+
+
 void LoaderGpuVersion::requestFocus(const LoaderFocusRequest& request){
     std::lock_guard<std::mutex> lock(focusRequestMtx);
     LoaderFocusRequest next = request;
@@ -1008,6 +1729,9 @@ bool LoaderGpuVersion::run(CuRast* editor, CUcontext* context){
 	// Chunk points of the drops being read (see `initOverview'): after `fetchFromDevice', which
 	// counts the inserted overview batches
 	updateOverview();
+
+	// Overview surface (see `initMesh'): after `fetchFromDevice', which marks the inserted batches
+	updateMesh();
 
 	// Preview of the loaded batches in view (before sending: see `updatePreview')
 	updatePreview();
@@ -1087,7 +1811,11 @@ std::optional<LoaderFileEntry> loaderRegisterFile(const std::string& file){
 /// Create the regular batches of a registered file (second half of the former `createNewBatches')
 /// Their bounds are estimated from the overview sample: `samples[k]' is point `k * stride' of the
 /// file, so the samples in [first, first + count) outline the batch (else the header bounds)
-void loaderCreateFileBatches(const LoaderFileEntry& entry, const std::vector<CPoint>& samples, uint64_t stride){
+/// Batch b (points [b x MAX_POINTS_PER_BATCHES, ...)) gets the global id `batch_id_base' + b of the
+/// overview surface (none if `OVERVIEW_MESH_NO_BATCH', see `LoaderGpuVersion::initMesh')
+void loaderCreateFileBatches(const LoaderFileEntry& entry, const std::vector<CPoint>& samples, uint64_t stride,
+	uint32_t batch_id_base = OVERVIEW_MESH_NO_BATCH
+){
 	LoaderGpuVersion::BatchBounds header_bounds = {};
 	header_bounds.extend(glm::vec3(float(entry.header->min_x), float(entry.header->min_y), float(entry.header->min_z)));
 	header_bounds.extend(glm::vec3(float(entry.header->max_x), float(entry.header->max_y), float(entry.header->max_z)));
@@ -1101,6 +1829,9 @@ void loaderCreateFileBatches(const LoaderFileEntry& entry, const std::vector<CPo
 		new_batch->first = first_point;
 		new_batch->count = std::min(entry.num_points - first_point, uint64_t(OocSimLodSettings::MAX_POINTS_PER_BATCHES));
 		new_batch->state = BatchState::ToLoad;
+		if(batch_id_base != OVERVIEW_MESH_NO_BATCH){
+			new_batch->mesh_batch_id = batch_id_base + static_cast<uint32_t>(first_point / OocSimLodSettings::MAX_POINTS_PER_BATCHES);
+		}
 
 		LoaderGpuVersion::PendingBatch pending = {};
 		pending.batch = new_batch;
@@ -1328,8 +2059,8 @@ bool loaderHeadersBounds(const std::vector<std::optional<LoaderFileEntry>>& entr
 	return true;
 }
 
-/// Bounds of the first overview ("Overview 0"), for the "zoom to Overview 0" entry of the file
-/// explorer: the exact bounds of its chunk points (the header bounds may be missing or inaccurate)
+/// Bounds of the first overview ("Overview 0"), for the "Zoom to overview" button of the toolbar: the
+/// exact bounds of its chunk points (the header bounds may be missing or inaccurate)
 /// Function-local static: built on first use, whatever the initialisation order of this file
 struct LoaderFirstOverview {
 	std::mutex mtx;
@@ -1397,7 +2128,7 @@ std::string loaderCreateOverviewBatches(const std::vector<std::optional<LoaderFi
 		overview_index, nb_samples, nb_files
 	);
 
-	// The first overview's bounds, for the "Overview 0" entry of the file explorer
+	// The first overview's bounds, for the "Zoom to overview" button of the toolbar
 	if(overview_index == 0){
 		LoaderGpuVersion::BatchBounds bounds = {};
 		for(const CPoint& point : all_samples){ bounds.extend(point.position); }
@@ -1552,6 +2283,9 @@ void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files)
 		nb_expected_samples += (entry->num_points + stride - 1) / stride;
 	}
 	const uint32_t drop_id = overviewBeginDrop(nb_expected_samples);
+	// Its overview surface (see `initMesh'; 0: no surface buffers). Whatever the method, none too: the
+	// toolbar can switch it while the drop is drawn
+	const uint32_t mesh_drop_id = meshBeginDrop();
 
 	// The camera frames the dropped files now, before any of their points is read (main thread, next
 	// frame, if `autoFocusOnDrop'): the overview fills the view as it is read
@@ -1610,11 +2344,28 @@ void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files)
 	auto on_points = [drop_id](const CPoint* points, uint64_t nb_points){
 		LoaderGpuVersion::overviewAppend(drop_id, points, nb_points);
 	};
+	// Overview surface, per file (each entry written by the thread of its file only): global id of its
+	// first regular batch (`OVERVIEW_MESH_NO_BATCH': none)
+	std::vector<uint32_t> mesh_batch_id_bases(files.size(), OVERVIEW_MESH_NO_BATCH);
 	// Full parallelism: no decoding slot here (the slots only limit the loading workers)
 	for_each_file(overview_order, [&](uint32_t i){
 		samples[i] = loaderReadChunkPoints(*entries[i], strides[i], on_points);
+		// The surface of the file, before its regular batches exist (a batch inserted first would retire
+		// its triangles as soon as they are uploaded anyway: the inserted bits are kept)
+		if(mesh_drop_id != 0 && !samples[i].empty()){
+			const uint64_t batch_size = std::max<uint64_t>(1, OocSimLodSettings::MAX_POINTS_PER_BATCHES);
+			const uint64_t nb_file_batches = (entries[i]->num_points + batch_size - 1) / batch_size;
+			// Overview only: no regular batch will ever replace its triangles
+			if(!is_overview_only){ mesh_batch_id_bases[i] = meshReserveBatchIds(nb_file_batches); }
+			// The method now (switched meanwhile: the file is rebuilt with the new one by a rebuild job)
+			const uint32_t mesh_method = overviewMeshMethod.load();
+			std::vector<glm::vec3> positions(samples[i].size());
+			for(size_t k = 0; k < samples[i].size(); k++){ positions[k] = samples[i][k].position; }
+			meshAppendFile(mesh_drop_id, samples[i], strides[i], mesh_batch_id_bases[i], nb_file_batches,
+				mesh_method, overviewMeshTriangulateFile(positions, loaderMeshParams(mesh_method)));
+		}
 		if(loads_batches_during_overview){
-			loaderCreateFileBatches(*entries[i], samples[i], strides[i]);
+			loaderCreateFileBatches(*entries[i], samples[i], strides[i], mesh_batch_id_bases[i]);
 			// The summary of the pending batches (send-time hold back, cancellations) sees them now
 			std::lock_guard<std::mutex> lock(pendingSummaryMtx);
 			pendingSummaryIsValid = false;
@@ -1628,6 +2379,10 @@ void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files)
 	const std::string overview_record = loaderCreateOverviewBatches(entries, samples);
 	if(!overview_record.empty()){ nbOverviewsCreated++; }
 	overviewEndDrop(drop_id, overview_record);
+
+	// Every file of the overview surface is appended: the next rebuild job joins them (seams, see
+	// `meshStartRemesh')
+	meshEndDrop(mesh_drop_id);
 
 	// Exact bounds of the drop, from its chunk points: the camera moves again if the header bounds
 	// were missing, invalid or wrong (only if it is still where the first move put it)
@@ -1654,7 +2409,7 @@ void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files)
 	//    overview only: the octree then only receives the overview batches)
 	if(!loads_batches_during_overview && !is_overview_only){
 		for(uint32_t i = 0; i < entries.size(); i++){
-			if(entries[i]){ loaderCreateFileBatches(*entries[i], samples[i], strides[i]); }
+			if(entries[i]){ loaderCreateFileBatches(*entries[i], samples[i], strides[i], mesh_batch_id_bases[i]); }
 		}
 	}
 }
@@ -2240,15 +2995,23 @@ LoaderProgress LoaderGpuVersion::loadingProgress(){
     return progress;
 }
 
-void LoaderGpuVersion::filesRecordUi(){
-	ImGui::SetNextWindowSize(ImVec2(500, 400), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("File Explorer")) {
-        ImGui::End();
-        return;
-    }
+void LoaderGpuVersion::overviewToolbarUi(){
+    // Same look as the widget buttons of the toolbar: highlighted when active
+    auto highlighted_button = [](const char* label, bool is_active){
+        ImGui::PushStyleColor(ImGuiCol_Button, is_active ? ImVec4(0.06f, 0.53f, 0.98f, 1.00f) : ImGui::GetStyle().Colors[ImGuiCol_Button]);
+        const bool is_pressed = ImGui::Button(label);
+        ImGui::PopStyleColor(1);
+        return is_pressed;
+    };
 
-    // Zoom on the first overview (the chunk points of the first dropped files)
+    // Row 1: the File Explorer window, the camera on the first overview, the camera move on a drop
+    if (highlighted_button("File explorer##overview", CuRastSettings::showFileExplorer)) {
+        CuRastSettings::showFileExplorer = !CuRastSettings::showFileExplorer;
+    }
+    if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Show / hide the File Explorer window (dropped files and their loading)"); }
+    ImGui::SameLine();
     {
+        // Zoom on the first overview (the chunk points of the first dropped files)
         bool has_first_overview = false;
         glm::vec3 mins = glm::vec3(0.0f);
         glm::vec3 maxs = glm::vec3(0.0f);
@@ -2259,50 +3022,132 @@ void LoaderGpuVersion::filesRecordUi(){
             mins = first_overview.mins;
             maxs = first_overview.maxs;
         }
-        if (!has_first_overview) { ImGui::BeginDisabled(); }
-        if (ImGui::Selectable("Overview", false, ImGuiSelectableFlags_None, ImVec2(0, 0)) && has_first_overview) {
+        ImGui::BeginDisabled(!has_first_overview);
+        if (ImGui::Button("Zoom to overview##overview") && has_first_overview) {
             printf("Zooming out on the entire cloud\n");
             Runtime::controls->focus(mins, maxs, 1.f);
         }
-        if (!has_first_overview) { ImGui::EndDisabled(); }
-
-        // Drops: camera move and order of the progressive overview (settings.toml: AUTO_FOCUS_ON_DROP,
-        // OVERVIEW_FILL_ORDER); they apply to the next drop
-        ImGui::Checkbox("Auto focus on drop", &autoFocusOnDrop);
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Move the camera onto the dropped files as soon as their headers are read");
-        }
-        const char* fill_orders[] = {"As dropped", "Shuffled", "Center first"};
-        int fill_order = static_cast<int>(std::min<uint32_t>(overviewFillOrder.load(), 2u));
-        ImGui::SetNextItemWidth(160.0f);
-        if (ImGui::Combo("Overview fill order", &fill_order, fill_orders, IM_ARRAYSIZE(fill_orders))) {
-            overviewFillOrder = static_cast<uint32_t>(fill_order);
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Order in which the files of a drop are read for the overview:\n"
-                "  As dropped: folder order (a tiled dataset fills tile after tile)\n"
-                "  Shuffled: random, the whole area fills evenly\n"
-                "  Center first: from the centre of the dropped area outwards");
-        }
-        bool load_overview_only = loadOverviewOnly.load();
-        // No effect with overview only (no regular batch is created)
-        ImGui::BeginDisabled(load_overview_only);
-        bool load_batches_during_overview = loadBatchesDuringOverview.load();
-        if (ImGui::Checkbox("Load batches during overview", &load_batches_during_overview)) {
-            loadBatchesDuringOverview = load_batches_during_overview;
-        }
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip("Load the files already read by the overview (the closest first) while it reads the others");
-        }
         ImGui::EndDisabled();
-        if (ImGui::Checkbox("Load overview only", &load_overview_only)) {
-            loadOverviewOnly = load_overview_only;
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) { ImGui::SetTooltip("Frame the overview of the first dropped files"); }
+    }
+    // Drops: camera move and order of the progressive overview (settings.toml: AUTO_FOCUS_ON_DROP,
+    // OVERVIEW_FILL_ORDER); they apply to the next drop
+    ImGui::SameLine();
+    ImGui::Checkbox("Auto focus##overview", &autoFocusOnDrop);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Move the camera onto the dropped files as soon as their headers are read");
+    }
+
+    // Row 2: how the next drops are loaded
+    const char* fill_orders[] = {"As dropped", "Shuffled", "Center first"};
+    int fill_order = static_cast<int>(std::min<uint32_t>(overviewFillOrder.load(), 2u));
+    ImGui::SetNextItemWidth(110.0f);
+    if (ImGui::Combo("##overview_fill_order", &fill_order, fill_orders, IM_ARRAYSIZE(fill_orders))) {
+        overviewFillOrder = static_cast<uint32_t>(fill_order);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Order in which the files of a drop are read for the overview:\n"
+            "  As dropped: folder order (a tiled dataset fills tile after tile)\n"
+            "  Shuffled: random, the whole area fills evenly\n"
+            "  Center first: from the centre of the dropped area outwards");
+    }
+    ImGui::SameLine();
+    bool load_overview_only = loadOverviewOnly.load();
+    // No effect with overview only (no regular batch is created)
+    ImGui::BeginDisabled(load_overview_only);
+    bool load_batches_during_overview = loadBatchesDuringOverview.load();
+    if (ImGui::Checkbox("Batches during overview##overview", &load_batches_during_overview)) {
+        loadBatchesDuringOverview = load_batches_during_overview;
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Load batches during the overview: the files already read by the overview are loaded\n"
+            "(the closest first) while it reads the others (applies to the next drop)");
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Overview only##overview", &load_overview_only)) {
+        loadOverviewOnly = load_overview_only;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Load the overview only: only the chunk points (one per LAZ chunk) go into the octree, the\n"
+            "regular batches of the next drops are never created, nothing else of their files is loaded");
+    }
+
+    // Row 3: overview surface (settings.toml: OVERVIEW_MESH_*): drawn or not, method (a switch rebuilds
+    // the drawn drops), how full its buffers are. The methods share the buffers: switching allocates nothing. With
+    // OVERVIEW_MESH_METHOD = "none" there are no buffers: disabled
+    const bool has_mesh = meshDeviceVertices != nullptr;
+    uint64_t nb_vertices = 0, nb_triangles = 0;
+    if (has_mesh) {
+        std::lock_guard<std::mutex> lock(meshMtx);
+        nb_vertices = meshVerticesWritten;
+        nb_triangles = meshTrianglesWritten;
+    }
+    ImGui::BeginDisabled(!has_mesh);
+    ImGui::Checkbox("Surface##overview", &drawOverviewMesh);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (has_mesh) {
+            ImGui::SetTooltip("Draw the overview surface: triangles of the chunk points of every file, drawn until the\n"
+                "real points of their region are inserted in the octree\n"
+                "%llu / %llu vertices, %llu / %llu triangles in use",
+                (unsigned long long)nb_vertices, (unsigned long long)meshVertexCapacity,
+                (unsigned long long)nb_triangles, (unsigned long long)meshTriangleCapacity);
+        } else {
+            ImGui::SetTooltip("No overview surface: OVERVIEW_MESH_METHOD = \"none\" (or OVERVIEW_MESH_MAX_VERTICES = 0)\n"
+                "in settings.toml, nothing is allocated");
         }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Only the overview (one point per LAZ chunk) goes into the octree: the regular batches\n"
-                "of the next drops are never created, nothing else of their files is loaded");
-        }
-        ImGui::Separator();
+    }
+    ImGui::SameLine();
+    const char* mesh_methods[] = {"None", "Delaunay XY", "ImMesh", "Ball pivoting", "Auto splats"};
+    int mesh_method = static_cast<int>(std::min<uint32_t>(overviewMeshMethod.load(), 4u));
+    ImGui::SetNextItemWidth(110.0f);
+    ImGui::BeginDisabled(!has_mesh);
+    if (ImGui::Combo("##overview_mesh_method", &mesh_method, mesh_methods, IM_ARRAYSIZE(mesh_methods))) {
+        overviewMeshMethod = static_cast<uint32_t>(mesh_method);
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Surface of the chunk points (a switch rebuilds the surface of the drops already drawn, in\n"
+            "the background, in the same buffers):\n"
+            "  None: no surface\n"
+            "  Delaunay XY: LidarScout's first stage (2D Delaunay in the XY plane): terrain\n"
+            "  ImMesh: voxel-wise local planes (ImMesh): 3D surfaces too, slower to build\n"
+            "  Ball pivoting: a ball rolling over the points: 3D, open where the points are too sparse\n"
+            "  Auto splats: an opaque ellipse per chunk point (Auto Splats, once per file): no triangle");
+    }
+    ImGui::SameLine();
+    const char* color_methods[] = {"Raw colors", "Laplacian", "Weighted laplacian", "Gaussian kNN"};
+    int color_method = static_cast<int>(std::min<uint32_t>(overviewMeshColorSmoothing.load(), 3u));
+    ImGui::SetNextItemWidth(130.0f);
+    ImGui::BeginDisabled(!has_mesh);
+    if (ImGui::Combo("##overview_mesh_colors", &color_method, color_methods, IM_ARRAYSIZE(color_methods))) {
+        overviewMeshColorSmoothing = static_cast<uint32_t>(color_method);
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Colors of the surface, smoothed once all the files of a drop are read (a switch applies to the\n"
+            "drops already drawn, in the background; the colors of the chunk points are kept):\n"
+            "  Raw colors: the colors of the chunk points\n"
+            "  Laplacian: mean of the neighbours in the triangles, across the files (OVERVIEW_MESH_COLOR_ITERATIONS)\n"
+            "  Weighted laplacian: same, nearer neighbours count more (uneven sampling)\n"
+            "  Gaussian kNN: Gaussian mean of the nearest points, whatever the surface (splats too;\n"
+            "    OVERVIEW_MESH_COLOR_NEIGHBOURS)");
+    }
+    // A rebuild job is running (main thread only, like the job pointer)
+    if (meshRemeshJob) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("rebuilding...");
+    }
+}
+
+void LoaderGpuVersion::filesRecordUi(){
+    // Shown / hidden from the toolbar (Overview section) or with its close button
+    if (!CuRastSettings::showFileExplorer) { return; }
+	ImGui::SetNextWindowSize(ImVec2(500, 400), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("File Explorer", &CuRastSettings::showFileExplorer)) {
+        ImGui::End();
+        return;
     }
 
     // Folder tree of the files, cached (see `LoaderFilesTreeCache'): rebuilt only when files were

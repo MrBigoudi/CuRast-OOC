@@ -42,6 +42,7 @@ struct CuRastSettings{
 	static inline bool showOverlay = true;
 	static inline bool showInset = false;
 	static inline bool showBenchmarking = false;
+	static inline bool showFileExplorer = false;
 	static inline int supersamplingFactor = 1;
 
 	static inline bool enableLinearInterpolation = true;

@@ -2947,6 +2947,25 @@ void GpuVersion::renderOctree(RenderTarget& target){
             }
             LoaderGpuVersion::overviewRecordDrawn();
         }
+
+        // Overview surface: the triangles of the chunk points whose regular batches are not all inserted
+        // yet (see `LoaderGpuVersion::initMesh'). Whole warps: the block size is a multiple of 32
+        if(LoaderGpuVersion::meshDeviceVertices){
+            uint32_t mesh_nb_triangles = LoaderGpuVersion::meshDrawCount();
+            if(mesh_nb_triangles > 0){
+                const COverviewMeshVertex* mesh_vertices = LoaderGpuVersion::meshDeviceVertices;
+                const COverviewMeshTriangle* mesh_triangles = LoaderGpuVersion::meshDeviceTriangles;
+                const uint32_t* mesh_inserted_bits = LoaderGpuVersion::meshDeviceBits;
+                uint32_t mesh_nb_batch_ids = LoaderGpuVersion::meshBatchIdCapacity;
+                float mesh_depth_bias = OocSimLodSettings::OVERVIEW_MESH_DEPTH_BIAS;
+                prog->launch("kernel_draw_overview_mesh", {
+                    &renderingTarget, &renderingSettings,
+                    &mesh_vertices, &mesh_triangles, &mesh_nb_triangles,
+                    &mesh_inserted_bits, &mesh_nb_batch_ids, &mesh_depth_bias
+                }, launch_settings);
+            }
+            LoaderGpuVersion::meshRecordDrawn();
+        }
     }
 
     updateHostCache();

@@ -83,7 +83,7 @@ void CuRast::makeToolbar(){
 		ImVec4 tint_col = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
 		float iconSize = 16.0f;
 
-		if (ImGui::BeginTable("ToolbarTable", 3, ImGuiTableFlags_SizingFixedFit)){
+		if (ImGui::BeginTable("ToolbarTable", 4, ImGuiTableFlags_SizingFixedFit)){
 
 			{ // WIDGETS
 
@@ -277,6 +277,15 @@ void CuRast::makeToolbar(){
 				if(bg == 2) CuRastSettings::background = {1.0f, 1.0f, 1.0f, 1.0f};
 				if(bg == 3) CuRastSettings::background = {0.0f, 0.0f, 0.0f, 1.0f};
 				
+				endSection();
+			}
+
+			{ // Overview: File Explorer window, camera on the overview, settings of the next drops, overview
+			  // surface (see `LoaderGpuVersion::overviewToolbarUi')
+				ImGui::TableSetColumnIndex(3);
+
+				startSection("Overview");
+				LoaderGpuVersion::overviewToolbarUi();
 				endSection();
 			}
 

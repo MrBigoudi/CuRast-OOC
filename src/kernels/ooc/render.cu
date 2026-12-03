@@ -1,4 +1,5 @@
 #include "utils.cuh"
+#include "overviewMeshRaster.cuh"
 
 
 __device__
@@ -1085,6 +1086,168 @@ void kernel_draw_preview_batches(
         drawPoint(target, settings, point.position,
             modeColor(settings, point.color, 0xff0080ffu, pointNodeModeColor(settings, point.position))
         );
+    }
+}
+
+
+
+/// Overview surface (see `LoaderGpuVersion::initMesh'): the triangles of the chunk points, drawn until
+/// the regular batches of their three vertices are inserted (`inserted_bits': bit i set once the
+/// regular batch of global id i is inserted; then the octree draws its points)
+/// Same buffer as the points: depth | color, the smaller fragment wins. The depth of the surface is
+/// scaled by 1 + `depth_bias': a point lying on the surface, or slightly behind it, wins over it (the
+/// surface only interpolates the chunk points, the real surface is around it)
+/// Finest level only, and not drawn with the pyramid (`use_multiscale': the network expects points),
+/// with a debug LOD or for dataset creation
+/// One thread per triangle (clipping and setup); a triangle covering more than
+/// OVERVIEW_MESH_LOCAL_MAX_PIXELS pixel candidates is rasterized by the whole warp instead (close to
+/// the camera a triangle covers up to the whole screen: a single thread would hold the warp back)
+/// Needs whole warps: run on blocks of a multiple of 32 threads ("NB SMs" blocks of size 256)
+__device__ constexpr uint32_t OVERVIEW_MESH_LOCAL_MAX_PIXELS = 64;
+__device__ constexpr uint32_t OVERVIEW_MESH_DEBUG_COLOR = 0xff8080ffu;   // voxel debug mode: salmon
+
+__device__ __forceinline__
+bool overviewMeshIsBatchInserted(const uint32_t* inserted_bits, uint32_t nb_batch_ids, uint32_t batch_id){
+    // `OVERVIEW_MESH_NO_BATCH' is never below `nb_batch_ids': never inserted
+    return batch_id < nb_batch_ids && ((inserted_bits[batch_id >> 5] >> (batch_id & 31u)) & 1u) != 0;
+}
+
+extern "C" __global__
+void kernel_draw_overview_mesh(
+	CRenderTarget target,
+    CRenderingSettings settings,
+    const COverviewMeshVertex* vertices,
+    const COverviewMeshTriangle* triangles,
+    uint32_t nb_triangles,
+    const uint32_t* inserted_bits,
+    uint32_t nb_batch_ids,
+    float depth_bias
+){
+    // Uniform for the whole grid: every warp below stays complete (the warp primitives need all lanes)
+    if(settings.debug_lod_to_render != -1 || settings.use_multiscale || settings.draw_every_x_points != 1){return;}
+
+    constexpr uint32_t FULL_MASK = 0xFFFFFFFFu;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint64_t warp_id = (uint64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const uint64_t nb_warps = (uint64_t(gridDim.x) * blockDim.x) >> 5;
+
+    const mat4 view_proj = target.proj * target.view;
+    const float depth_scale = 1.0f + fmaxf(depth_bias, 0.0f);
+    uint64_t* colorbuffer = target.colorbuffers[0];
+    uint64_t* framebuffer = target.framebuffers[0];
+    auto write = [&](uint32_t pixel, uint64_t fragment){
+        // As `drawPoint' (LOD 0)
+        if(fragment < colorbuffer[pixel]){
+            const uint64_t lod_frag = 0;
+            atomicMin(&colorbuffer[pixel], fragment);
+            atomicMin(&framebuffer[pixel], lod_frag);
+        }
+    };
+    // Not in the octree: grey in the per node / per level modes (as the other points not inserted yet)
+    const uint32_t no_node_color = nodeModeColor(settings, CINVALID_ID);
+
+    // 32 consecutive records per warp and per iteration (the loop bounds are uniform in the warp)
+    for(uint64_t base = warp_id * 32; base < nb_triangles; base += nb_warps * 32){
+        const uint64_t record_index = base + lane;
+
+        // 1. The lane's record, if still drawn: a triangle (one primitive: its 3 corners in `clip'), or a
+        //    splat (auto splats: an octagon, a fan of 6 primitives; `clip': its centre, then its two
+        //    semi-axes with w = 0), with the colors of its corners
+        int nb_primitives = 0;
+        bool is_splat = false;
+        vec4 clip[3];
+        vec3 rgb[3];
+        uint32_t alpha = 0;
+        if(record_index < nb_triangles){
+            const COverviewMeshTriangle record = triangles[record_index];
+            if(record.vertices[0] & OVERVIEW_MESH_SPLAT_FLAG){
+                const COverviewMeshVertex v = vertices[record.vertices[0] & ~OVERVIEW_MESH_SPLAT_FLAG];
+                vec3 major, minor;
+                if(!overviewMeshIsBatchInserted(inserted_bits, nb_batch_ids, v.batch_id)
+                    && overviewMeshDecodeSplat(record.vertices[1], record.vertices[2], major, minor)
+                ){
+                    const uint32_t color = modeColor(settings, v.color, OVERVIEW_MESH_DEBUG_COLOR, no_node_color);
+                    alpha = color & 0xFF000000u;
+                    clip[0] = view_proj * vec4(v.position, 1.0f);
+                    clip[1] = view_proj * vec4(major, 0.0f);
+                    clip[2] = view_proj * vec4(minor, 0.0f);
+                    rgb[0] = vec3(float(color & 0xFFu), float((color >> 8) & 0xFFu), float((color >> 16) & 0xFFu));
+                    is_splat = true;
+                    nb_primitives = OVERVIEW_MESH_SPLAT_CORNERS - 2;
+                }
+            } else {
+                const COverviewMeshVertex v0 = vertices[record.vertices[0]];
+                const COverviewMeshVertex v1 = vertices[record.vertices[1]];
+                const COverviewMeshVertex v2 = vertices[record.vertices[2]];
+                const bool is_replaced = overviewMeshIsBatchInserted(inserted_bits, nb_batch_ids, v0.batch_id)
+                    && overviewMeshIsBatchInserted(inserted_bits, nb_batch_ids, v1.batch_id)
+                    && overviewMeshIsBatchInserted(inserted_bits, nb_batch_ids, v2.batch_id);
+                if(!is_replaced){
+                    const COverviewMeshVertex* corners[3] = {&v0, &v1, &v2};
+                    for(int i = 0; i < 3; i++){
+                        // Color of the vertex in the current mode (per-file overview mode: its file's color)
+                        const uint32_t color = modeColor(settings, corners[i]->color, OVERVIEW_MESH_DEBUG_COLOR, no_node_color);
+                        if(i == 0){ alpha = color & 0xFF000000u; }
+                        clip[i] = view_proj * vec4(corners[i]->position, 1.0f);
+                        rgb[i] = vec3(float(color & 0xFFu), float((color >> 8) & 0xFFu), float((color >> 16) & 0xFFu));
+                    }
+                    nb_primitives = 1;
+                }
+            }
+        }
+
+        // Every primitive of the lane's record, clipped (one primitive per lane and per step)
+        for(int primitive = 0; __any_sync(FULL_MASK, primitive < nb_primitives); primitive++){
+            COverviewMeshClipVertex polygon[OVERVIEW_MESH_MAX_POLYGON];
+            int nb_polygon_vertices = 0;
+            if(primitive < nb_primitives){
+                for(int i = 0; i < 3; i++){
+                    // Splat: triangle (0, primitive + 1, primitive + 2) of the fan of its octagon
+                    polygon[i].clip = is_splat ? overviewMeshSplatCorner(clip[0], clip[1], clip[2], (i == 0) ? 0 : primitive + i) : clip[i];
+                    polygon[i].rgb = is_splat ? rgb[0] : rgb[i];
+                }
+                nb_polygon_vertices = overviewMeshClipTriangle(polygon);
+            }
+
+            // 2. The fan of the clipped polygon, one sub-triangle per lane and per step: drawn by its lane
+            //    if small, by the whole warp if large (one large triangle after the other)
+            const int nb_sub_triangles = (nb_polygon_vertices >= 3) ? nb_polygon_vertices - 2 : 0;
+            for(int k = 0; __any_sync(FULL_MASK, k < nb_sub_triangles); k++){
+                COverviewMeshScreenTriangle screen = {};   // shuffled below even by the lanes without one
+                int x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+                bool has_pixels = false;
+                if(k < nb_sub_triangles){
+                    has_pixels = overviewMeshSetupScreenTriangle(polygon[0], polygon[k + 1], polygon[k + 2],
+                        alpha, target.width, target.height, screen, x0, y0, x1, y1);
+                }
+                const uint32_t nb_pixels = has_pixels ? uint32_t(x1 - x0 + 1) * uint32_t(y1 - y0 + 1) : 0u;
+                const bool is_large = nb_pixels > OVERVIEW_MESH_LOCAL_MAX_PIXELS;
+                if(has_pixels && !is_large){
+                    overviewMeshRasterize(screen, x0, y0, x1, y1, 0u, 1u, target.width, depth_scale, write);
+                }
+
+                uint32_t large_lanes = __ballot_sync(FULL_MASK, is_large);
+                while(large_lanes != 0){
+                    const int source = __ffs(large_lanes) - 1;
+                    large_lanes &= large_lanes - 1;
+                    COverviewMeshScreenTriangle shared;
+                    for(int i = 0; i < 3; i++){
+                        shared.x[i] = __shfl_sync(FULL_MASK, screen.x[i], source);
+                        shared.y[i] = __shfl_sync(FULL_MASK, screen.y[i], source);
+                        shared.inv_w[i] = __shfl_sync(FULL_MASK, screen.inv_w[i], source);
+                        shared.r[i] = __shfl_sync(FULL_MASK, screen.r[i], source);
+                        shared.g[i] = __shfl_sync(FULL_MASK, screen.g[i], source);
+                        shared.b[i] = __shfl_sync(FULL_MASK, screen.b[i], source);
+                    }
+                    shared.alpha = __shfl_sync(FULL_MASK, screen.alpha, source);
+                    const int sx0 = __shfl_sync(FULL_MASK, x0, source);
+                    const int sy0 = __shfl_sync(FULL_MASK, y0, source);
+                    const int sx1 = __shfl_sync(FULL_MASK, x1, source);
+                    const int sy1 = __shfl_sync(FULL_MASK, y1, source);
+                    overviewMeshRasterize(shared, sx0, sy0, sx1, sy1, lane, 32u, target.width, depth_scale, write);
+                }
+            }
+        }
     }
 }
 

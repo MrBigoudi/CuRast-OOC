@@ -278,22 +278,74 @@ struct OocSimLodSettings {
     /// most this many points (16 bytes each, device and pinned host memory); 0 = disabled (the
     /// overview is drawn once every file was read, as before)
     static inline uint32_t OVERVIEW_BUFFER_MAX_POINTS;
+    /// Overview surface (see `LoaderGpuVersion::initMesh'): the chunk points of every file triangulated
+    /// as soon as they are read, drawn until the regular batches of their region are inserted
+    /// Method (toml: "none", "delaunay_xy" or "immesh"; also in the toolbar, per drop, unless "none":
+    /// then nothing is allocated). Same values as `OverviewMeshMethod' (overviewMesh.h)
+    static constexpr uint32_t OVERVIEW_MESH_NONE = 0;           // no surface, nothing allocated
+    static constexpr uint32_t OVERVIEW_MESH_DELAUNAY_XY = 1;    // LidarScout: 2D Delaunay in the XY plane (2.5D)
+    static constexpr uint32_t OVERVIEW_MESH_IMMESH = 2;         // ImMesh: voxel-wise local plane Delaunay (3D)
+    static constexpr uint32_t OVERVIEW_MESH_BALL_PIVOTING = 3;  // ball pivoting (3D)
+    static constexpr uint32_t OVERVIEW_MESH_AUTO_SPLATS = 4;    // auto splats: an opaque ellipse per chunk point
+    static inline uint32_t OVERVIEW_MESH_METHOD;
+    /// At most this many vertices (20 bytes each, device and pinned host memory) and
+    /// OVERVIEW_MESH_TRIANGLES_PER_VERTEX x as many triangles (12 bytes each); 0 = disabled
+    static inline uint32_t OVERVIEW_MESH_MAX_VERTICES;
+    /// Triangles allocated per vertex: a Delaunay triangulation has at most 2 per point, plus the seams
+    static constexpr double OVERVIEW_MESH_TRIANGLES_PER_VERTEX = 2.5;
+    /// A triangle with an edge longer than this many times the 95th percentile of the edge lengths of its
+    /// file is dropped (only the slivers along the outline: see overviewMesh.h); 0 = no limit
+    static inline float OVERVIEW_MESH_MAX_EDGE_FACTOR;
+    /// Delaunay XY: a chunk point further than this many times the median edge length from the median
+    /// height of its neighbours is not triangulated (noise returns). ImMesh: a point further than this
+    /// many scales from the PCA plane of a voxel is not triangulated by that voxel. 0 = kept
+    static inline float OVERVIEW_MESH_OUTLIER_FACTOR;
+    /// ImMesh: voxel side in scales (median distance to the 6th nearest point), nearest neighbours of
+    /// every point of a voxel, largest angle of a triangle in the projection plane (degrees), filling of
+    /// the gaps with Delaunay XY triangles (see overviewMesh.h)
+    static inline float OVERVIEW_MESH_IMMESH_VOXEL_FACTOR;
+    static inline uint32_t OVERVIEW_MESH_IMMESH_MAX_NEIGHBOURS;
+    static inline float OVERVIEW_MESH_IMMESH_MAX_ANGLE;
+    static inline bool OVERVIEW_MESH_IMMESH_FILL_GAPS;
+    /// Ball pivoting: radius of the first ball in scales, number of passes (the ball doubles each time)
+    static inline float OVERVIEW_MESH_BALL_RADIUS_FACTOR;
+    static inline uint32_t OVERVIEW_MESH_BALL_PASSES;
+    /// Auto splats: nearest points of a splat, radius factor, largest ratio major / minor radius
+    static inline uint32_t OVERVIEW_MESH_SPLAT_NEIGHBOURS;
+    static inline float OVERVIEW_MESH_SPLAT_RADIUS_FACTOR;
+    static inline float OVERVIEW_MESH_SPLAT_MAX_ANISOTROPY;
+    /// Smoothing of the vertex colors of a drop once all its files are read (also in the toolbar; same
+    /// values as `OverviewColorSmoothing'), iterations of the laplacians, nearest points of the Gaussian
+    static constexpr uint32_t OVERVIEW_MESH_COLOR_NONE = 0;
+    static constexpr uint32_t OVERVIEW_MESH_COLOR_LAPLACIAN = 1;
+    static constexpr uint32_t OVERVIEW_MESH_COLOR_WEIGHTED_LAPLACIAN = 2;
+    static constexpr uint32_t OVERVIEW_MESH_COLOR_GAUSSIAN_KNN = 3;
+    static inline uint32_t OVERVIEW_MESH_COLOR_SMOOTHING;
+    static inline uint32_t OVERVIEW_MESH_COLOR_ITERATIONS;
+    static inline uint32_t OVERVIEW_MESH_COLOR_NEIGHBOURS;
+    /// Depth of the surface scaled by 1 + this: the real points on or slightly behind it win
+    static inline float OVERVIEW_MESH_DEPTH_BIAS;
+    /// Regular batches that can retire triangles (one bit each, device and host): the batches created
+    /// after that many keep their triangles until every drop is retired
+    static inline uint32_t OVERVIEW_MESH_MAX_BATCH_IDS;
+    /// Draw the surface at startup (also in the toolbar, Overview section)
+    static inline bool OVERVIEW_MESH_DRAW;
     /// Order in which the files of a drop are read for the overview (toml: "as_dropped", "shuffled"
-    /// or "center_first"; also in the File Explorer window)
+    /// or "center_first"; also in the toolbar, Overview section)
     static constexpr uint32_t OVERVIEW_FILL_AS_DROPPED = 0;    // folder order (sorted paths)
     static constexpr uint32_t OVERVIEW_FILL_SHUFFLED = 1;      // random: the whole area fills evenly
     static constexpr uint32_t OVERVIEW_FILL_CENTER_FIRST = 2;  // from the centre of the drop outwards
     static inline uint32_t OVERVIEW_FILL_ORDER;
     /// Move the camera onto the dropped files (header bounds) as soon as they are dropped (initial value
-    /// of the File Explorer checkbox)
+    /// of the toolbar checkbox)
     static inline bool AUTO_FOCUS_ON_DROP;
     /// Create the regular batches of a file as soon as its chunk points are read, so that the loading
     /// workers start on the files already read while the overview reads the others (initial value of
-    /// the File Explorer checkbox). Off: the regular batches are created once every file is read
+    /// the toolbar checkbox). Off: the regular batches are created once every file is read
     static inline bool LOAD_BATCHES_DURING_OVERVIEW;
     /// Only the overview of the dropped files goes into the octree: their overview batches are created,
     /// sent and inserted as usual, their regular batches are never created (nothing else of them is
-    /// loaded); LOAD_BATCHES_DURING_OVERVIEW has no effect then (initial value of the File Explorer
+    /// loaded); LOAD_BATCHES_DURING_OVERVIEW has no effect then (initial value of the toolbar
     /// checkbox; read once per drop, the drops made before keep loading)
     static inline bool LOAD_OVERVIEW_ONLY;
     /// While such an overview is read, at most this many batches are loaded at once (the overview keeps
