@@ -132,6 +132,7 @@ void LoaderGpuVersion::init(){
     autoFocusOnDrop = OocSimLodSettings::AUTO_FOCUS_ON_DROP;
     overviewFillOrder = OocSimLodSettings::OVERVIEW_FILL_ORDER;
     loadBatchesDuringOverview = OocSimLodSettings::LOAD_BATCHES_DURING_OVERVIEW;
+    loadOverviewOnly = OocSimLodSettings::LOAD_OVERVIEW_ONLY;
 
 	batchesQueue = std::deque<std::shared_ptr<PointBatch>>(OocSimLodSettings::BATCHES_LIST_SIZE, nullptr);
     batchesQueueMutexes = std::deque<std::mutex>(OocSimLodSettings::BATCHES_LIST_SIZE);
@@ -1175,7 +1176,8 @@ struct LoaderPointConverter {
 		has_rgb = (fmt == 2 || fmt == 3 || fmt == 5 || fmt == 7 || fmt == 8 || fmt == 10);
 	}
 
-	/// Color bytes in memory: R, G, B, then A = 0 (the alpha byte is left at 0, as before)
+	/// Color bytes in memory: R, G, B, then A = 0 (the alpha byte is left at 0, as before; it holds the
+	/// overview tag of the chunk points, set by `loaderReadChunkPoints', see `COLOR_OVERVIEW_TAG_SHIFT')
 	void operator()(const laszip_point* laz_point, CPoint& out) const {
 		out.position = glm::vec3(
 			static_cast<float>(laz_point->X * scale_x + offset_x),
@@ -1202,9 +1204,22 @@ struct LoaderPointConverter {
 constexpr uint64_t LOADER_OVERVIEW_PUBLISH_INTERVAL = 4096;
 constexpr double LOADER_OVERVIEW_PUBLISH_SECONDS = 0.05;
 
+/// Overview tag of the chunk points of a file (see `COLOR_OVERVIEW_TAG_SHIFT'): 1-255 from a hash of its
+/// path (FNV-1a), so that a file keeps its color in the per-file overview color mode from one run to
+/// the next. 255 values: some files share a tag (only their color in that mode)
+uint32_t loaderOverviewTag(const std::string& file){
+	uint32_t hash = 2166136261u;
+	for(const unsigned char c : file){
+		hash ^= c;
+		hash *= 16777619u;
+	}
+	return 1u + hash % 255u;
+}
+
 /// The overview sample of a file: the first point of every LAZ chunk (stored uncompressed, so
 /// seeking to it and reading it decompresses nothing else), or every `OVERVIEW_FALLBACK_STRIDE'-th
 /// point for uncompressed LAS files and LAZ files with variable-size chunks
+/// Every point carries the overview tag of the file (`loaderOverviewTag'), in its alpha byte
 /// `on_points' (if set) receives the points as they are read (see `LoaderGpuVersion::overviewAppend')
 std::vector<CPoint> loaderReadChunkPoints(const LoaderFileEntry& entry, uint64_t& stride_out,
 	const std::function<void(const CPoint*, uint64_t)>& on_points = nullptr
@@ -1248,6 +1263,7 @@ std::vector<CPoint> loaderReadChunkPoints(const LoaderFileEntry& entry, uint64_t
 	stride_out = stride;
 
 	const LoaderPointConverter convert(*entry.header);
+	const uint32_t overview_tag_bits = loaderOverviewTag(*entry.file) << COLOR_OVERVIEW_TAG_SHIFT;
 	points.reserve((entry.num_points + stride - 1) / stride);
 	uint64_t nb_published = 0;
 	auto last_publish = std::chrono::steady_clock::now();
@@ -1265,6 +1281,7 @@ std::vector<CPoint> loaderReadChunkPoints(const LoaderFileEntry& entry, uint64_t
 		if(laszip_seek_point(laszip_reader, static_cast<laszip_I64>(index))){break;}
 		if(laszip_read_point(laszip_reader)){break;}
 		convert(laz_point, points.emplace_back());
+		points.back().color |= overview_tag_bits;   // before `on_points': the overview buffer has it too
 		if(on_points && (points.size() - nb_published >= LOADER_OVERVIEW_PUBLISH_INTERVAL
 			|| std::chrono::duration<double>(std::chrono::steady_clock::now() - last_publish).count() >= LOADER_OVERVIEW_PUBLISH_SECONDS)
 		){ publish(); }
@@ -1485,6 +1502,10 @@ struct LoaderDecodingSlot {
 
 
 void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files){
+	// Overview only (`loadOverviewOnly'): read once, the whole drop follows the value it had when it
+	// started; its regular batches are never created (neither during the overview nor after it)
+	const bool is_overview_only = loadOverviewOnly.load();
+
 	std::vector<uint32_t> indices(files.size());
 	std::iota(indices.begin(), indices.end(), 0u);
 	// The overview (headers + one point per LAZ chunk of every file) is created with the full
@@ -1570,7 +1591,8 @@ void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files)
 		std::lock_guard<std::mutex> lock(GpuVersion::initialAABBMtx);
 		is_root_known = GpuVersion::hasInitialAABB;
 	}
-	const bool loads_batches_during_overview = loadBatchesDuringOverview.load() && is_root_known;
+	// Overview only: no regular batch at all, the overview reads with every core
+	const bool loads_batches_during_overview = !is_overview_only && loadBatchesDuringOverview.load() && is_root_known;
 	if(loads_batches_during_overview){
 		// The overview reads with the cores the loading workers leave (see `nbLoadsDuringOverview')
 		nb_overview_threads = std::max(1u, nb_cores - std::min(nb_cores - 1, nbLoadsDuringOverview()));
@@ -1628,8 +1650,9 @@ void LoaderGpuVersion::createNewBatchesFromFiles(std::vector<std::string> files)
 		}
 	}
 
-	// 3. The regular batches of every file (already created during the overview otherwise)
-	if(!loads_batches_during_overview){
+	// 3. The regular batches of every file (already created during the overview otherwise; never with
+	//    overview only: the octree then only receives the overview batches)
+	if(!loads_batches_during_overview && !is_overview_only){
 		for(uint32_t i = 0; i < entries.size(); i++){
 			if(entries[i]){ loaderCreateFileBatches(*entries[i], samples[i], strides[i]); }
 		}
@@ -2261,12 +2284,23 @@ void LoaderGpuVersion::filesRecordUi(){
                 "  Shuffled: random, the whole area fills evenly\n"
                 "  Center first: from the centre of the dropped area outwards");
         }
+        bool load_overview_only = loadOverviewOnly.load();
+        // No effect with overview only (no regular batch is created)
+        ImGui::BeginDisabled(load_overview_only);
         bool load_batches_during_overview = loadBatchesDuringOverview.load();
         if (ImGui::Checkbox("Load batches during overview", &load_batches_during_overview)) {
             loadBatchesDuringOverview = load_batches_during_overview;
         }
-        if (ImGui::IsItemHovered()) {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             ImGui::SetTooltip("Load the files already read by the overview (the closest first) while it reads the others");
+        }
+        ImGui::EndDisabled();
+        if (ImGui::Checkbox("Load overview only", &load_overview_only)) {
+            loadOverviewOnly = load_overview_only;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Only the overview (one point per LAZ chunk) goes into the octree: the regular batches\n"
+                "of the next drops are never created, nothing else of their files is loaded");
         }
         ImGui::Separator();
     }

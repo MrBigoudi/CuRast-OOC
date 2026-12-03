@@ -247,6 +247,7 @@ void OocSimLodSettings::init_loader(){
     }
     AUTO_FOCUS_ON_DROP = init_field<bool>("AUTO_FOCUS_ON_DROP", true);
     LOAD_BATCHES_DURING_OVERVIEW = init_field<bool>("LOAD_BATCHES_DURING_OVERVIEW", true);
+    LOAD_OVERVIEW_ONLY = init_field<bool>("LOAD_OVERVIEW_ONLY", false);
     LOADING_THREADS_DURING_OVERVIEW = init_field<uint32_t>("LOADING_THREADS_DURING_OVERVIEW", 0);
     LOAD_RATE_WINDOW_SECONDS = std::max(0.1, init_field<double>("LOAD_RATE_WINDOW_SECONDS", 5.0));
     PREVIEW_ENABLED = init_field<bool>("PREVIEW_ENABLED", true);
@@ -859,6 +860,7 @@ void OocSimLodSettings::display(){
         : OVERVIEW_FILL_ORDER == OVERVIEW_FILL_CENTER_FIRST ? "center_first" : "shuffled");
     println("    - AUTO_FOCUS_ON_DROP: {}", AUTO_FOCUS_ON_DROP);
     println("    - LOAD_BATCHES_DURING_OVERVIEW: {}", LOAD_BATCHES_DURING_OVERVIEW);
+    println("    - LOAD_OVERVIEW_ONLY: {}", LOAD_OVERVIEW_ONLY);
     println("    - LOADING_THREADS_DURING_OVERVIEW: {}", LOADING_THREADS_DURING_OVERVIEW);
     println("    - LOAD_RATE_WINDOW_SECONDS: {}", LOAD_RATE_WINDOW_SECONDS);
     println("    - PREVIEW_ENABLED: {}", PREVIEW_ENABLED);

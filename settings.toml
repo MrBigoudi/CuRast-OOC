@@ -362,6 +362,10 @@ AUTO_FOCUS_ON_DROP = true
 ### Explorer window). false: the regular batches are created once every file of the drop is read
 ### (always the case for a first drop whose headers have no valid bounds: the overview sets the root)
 LOAD_BATCHES_DURING_OVERVIEW = true
+### Only the overview goes into the octree: the overview batches of a drop are inserted as usual, its regular
+### batches are never created, so nothing else of the dropped files is loaded (also in the File Explorer
+### window; read once per drop). LOAD_BATCHES_DURING_OVERVIEW has no effect then
+LOAD_OVERVIEW_ONLY = false
 ### While such an overview is read, at most this many batches are loaded at once, and the overview reads
 ### with the other cores; 0 = automatic (half of the loading threads, at least 1)
 LOADING_THREADS_DURING_OVERVIEW = 0

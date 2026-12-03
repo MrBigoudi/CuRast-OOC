@@ -224,7 +224,8 @@ CIdAABB findRenderedVoxelNode(
 
 
 // ======================================================================================================
-// Color modes (`CColorMode'): the colors, the voxel debug colors, one color per node, one per level
+// Color modes (`CColorMode'): the colors, the voxel debug colors, one color per node, one per level,
+// one per dropped file for the overview points
 // ======================================================================================================
 
 /// Opaque color from 8-bit channels, in the layout of the point colors (red in the low byte)
@@ -321,15 +322,31 @@ uint32_t pointNodeModeColor(const CRenderingSettings& settings, const vec3& posi
     return nodeModeColor(settings, node->aabb_index);
 }
 
-/// Color drawn for an element: its own color, its voxel debug color, or the color of its node
-/// (`node_color', from `nodeModeColor')
+/// Per-file overview mode: color of the overview (chunk) points of a file, from their tag (1-255, see
+/// `COLOR_OVERVIEW_TAG_SHIFT'), hashed like the node ids (tags of neighbouring files look different)
+/// Its alpha byte is 0 and the other elements are drawn with 0xFF in this mode: at equal depth the
+/// smaller fragment wins (`drawPoint'), so an overview point always shows over the copy of itself the
+/// regular batch of its file inserts at the very same position
+__device__ __forceinline__
+uint32_t overviewFileColor(uint32_t tag){
+    return nodeIdColor(tag) & COLOR_RGB_MASK;
+}
+
+/// Color drawn for an element: its own color, its voxel debug color, the color of its node
+/// (`node_color', from `nodeModeColor') or the color of its file if it is an overview point
+/// `original' is the element's color as stored, with its overview tag (dropped here: every mode but
+/// the per-file overview mode draws exactly the colors drawn before the tag existed)
 __device__ __forceinline__
 uint32_t modeColor(const CRenderingSettings& settings, uint32_t original, uint32_t voxel_debug, uint32_t node_color){
     switch(settings.color_mode){
         case ColorModeVoxelDebug: return voxel_debug;
         case ColorModeNode:
         case ColorModeLevel: return node_color;
-        default: return original;
+        case ColorModeOverviewFile: {
+            const uint32_t tag = original >> COLOR_OVERVIEW_TAG_SHIFT;
+            return (tag != 0) ? overviewFileColor(tag) : ((original & COLOR_RGB_MASK) | 0xFF000000u);
+        }
+        default: return original & COLOR_RGB_MASK;
     }
 }
 
@@ -476,7 +493,9 @@ void drawAllPoints(
             if(i % settings.draw_every_x_points != 0){continue;}
 
             const CPoint& point = cur_points->points[i];
-            drawPoint(target, settings, point.position, modeColor(settings, point.color, point.color, node_color));
+            drawPoint(target, settings, point.position,
+                modeColor(settings, point.color, point.color & COLOR_RGB_MASK, node_color)
+            );
         }
         cur_points = cur_points->next;
     }
@@ -947,9 +966,9 @@ void kernel_draw_visibility_cache(
         const CAABB& node_aabb = globalVariables.relationshipMap[node_id].aabb;
 
         const float cell_size = voxelCellSize(node_aabb);
-        const uint32_t voxel_color = voxel.color & 0x00FFFFFFu;
+        // With its overview tag: `modeColor' drops it (only the per-file overview mode reads it)
         drawSplat(target, settings, splat, voxel.getPosition(node_aabb),
-            modeColor(settings, voxel_color, 0xffff00ff, nodeModeColor(settings, node_id)), cell_size
+            modeColor(settings, voxel.color, 0xffff00ff, nodeModeColor(settings, node_id)), cell_size
         );
     }
 }
@@ -1103,7 +1122,9 @@ void drawEvictedNode(
         // For dataset creation
         if(i % settings.draw_every_x_points != 0){continue;}
         const CPackedPoint point = points[i];
-        drawPoint(target, settings, point.getPosition(aabb), modeColor(settings, point.color, point.color, node_color));
+        drawPoint(target, settings, point.getPosition(aabb),
+            modeColor(settings, point.color, point.color & COLOR_RGB_MASK, node_color)
+        );
     }
 
     if(is_cut){
@@ -1113,7 +1134,7 @@ void drawEvictedNode(
             if(i % settings.draw_every_x_points != 0){continue;}
             const CVoxel voxel = voxels[i];
             drawSplat(target, settings, splat, voxel.getPosition(aabb),
-                modeColor(settings, voxel.color & 0x00FFFFFFu, 0xffff00ff, node_color), cell_size
+                modeColor(settings, voxel.color, 0xffff00ff, node_color), cell_size
             );
         }
     }
@@ -1199,7 +1220,7 @@ void drawVoxelsInOctants(
             const uint32_t octant = uint32_t(voxel.getOctant());
             if(!(child_mask & (1u << octant))){continue;}
 
-            uint32_t voxel_color = modeColor(settings, voxel.color & 0x00FFFFFFu, color, node_color);
+            uint32_t voxel_color = modeColor(settings, voxel.color, color, node_color);
             drawSplat(target, settings, splat, voxel.getPosition(aabb), voxel_color, cell_size, node->level + 1);
         }
         cur_voxels = cur_voxels->next;
@@ -1308,7 +1329,7 @@ void drawAllVoxels(
             if(i % settings.draw_every_x_points != 0){continue;}
 
             const CVoxel voxel = cur_voxels->voxels[i];
-            uint32_t voxel_color = modeColor(settings, voxel.color & 0x00FFFFFFu, color, node_color);
+            uint32_t voxel_color = modeColor(settings, voxel.color, color, node_color);
             drawSplat(target, settings, splat, voxel.getPosition(aabb), voxel_color, cell_size,
                 node->level + 1
             );

@@ -9,7 +9,8 @@ struct CuRastSettings{
 	static inline int32_t voxelsPointsPerAxis = 1;
 	static inline float minPixelSpan = 64.;
 	// Point / voxel colors (`CColorMode' in kernels/ooc/GpuVersionInterface.h): 0 colors, 1 voxel
-	// debug colors, 2 one color per octree node, 3 one color per octree level
+	// debug colors, 2 one color per octree node, 3 one color per octree level, 4 one color per dropped
+	// file for the overview (chunk) points, the colors for the others
 	static inline int colorMode = 0;
 	static inline bool freeOldOctreeMemoryOnGPU = false;
 	static inline bool autoFreeOldOctreeMemoryOnGPU = true;

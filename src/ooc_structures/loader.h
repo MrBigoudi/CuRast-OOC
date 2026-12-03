@@ -355,7 +355,7 @@ struct LoaderGpuVersion {
     ///     before anything else: the first octree update sees the whole data set (overview of the
     ///     entire cloud, tight octree root)
     ///  2. then the regular batches of every file are created as before (the overview points are
-    ///     inserted a second time with them)
+    ///     inserted a second time with them); never with overview only (`loadOverviewOnly')
     static void createNewBatchesFromFiles(std::vector<std::string> files);
     static bool run(CuRast* editor, CUcontext* context);
 
@@ -510,6 +510,10 @@ struct LoaderGpuVersion {
     /// and the loading workers pick them as usual (camera priority). Initial value from the settings,
     /// changed in the File Explorer window; read once per drop
     static inline std::atomic<bool> loadBatchesDuringOverview{true};
+    /// Overview only (see `OocSimLodSettings::LOAD_OVERVIEW_ONLY'): the regular batches of a drop are
+    /// never created, only its overview batches reach the octree. Initial value from the settings,
+    /// changed in the File Explorer window; read once per drop (when it starts)
+    static inline std::atomic<bool> loadOverviewOnly{false};
     /// Drops whose overview is being read with their batches created meanwhile: while there is one, at
     /// most `nbLoadsDuringOverview()' batches are loaded at once (`loadOneBatch')
     static inline std::atomic<uint32_t> nbOverviewsLoadingBatches{0};

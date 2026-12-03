@@ -210,8 +210,18 @@ struct CAABB {
 	}
 };
 
+/// Overview tag of a color (`CPoint', `CVoxel', `CPackedPoint'): its alpha byte (bits 24-31), left at
+/// 0 by the loader for every regular point, holds 1-255 for the chunk points of the overview, one value
+/// per dropped file (see `loaderOverviewTag' in loader.cpp). It follows the point everywhere (overview
+/// buffer, overview batches, octree chunks, voxels sampled from it, evicted / stored packed points,
+/// host rendering buffers) and is only read by the per-file overview color mode
+/// (`ColorModeOverviewFile'); every other color mode drops it (`modeColor' in render.cu)
+constexpr uint32_t COLOR_OVERVIEW_TAG_SHIFT = 24;
+constexpr uint32_t COLOR_RGB_MASK = 0x00FFFFFFu;
+
 struct CPoint {
 	glm::vec3 position = {};
+	/// R | G << 8 | B << 16 | overview tag << 24 (see `COLOR_OVERVIEW_TAG_SHIFT')
 	uint32_t color = 0;
 
 	__device__ __forceinline__ CPoint():position(glm::vec3(0,0,0)), color(0) {}
@@ -1094,7 +1104,9 @@ enum CColorMode : uint32_t {
 	ColorModeVoxelDebug = 1,   // debug colors: voxels by level, points by source (cache, pending, preview)
 	ColorModeNode = 2,         // one color per octree node (hash of its id)
 	ColorModeLevel = 3,        // one color per octree level
-	ColorModeCount = 4
+	ColorModeOverviewFile = 4, // overview (chunk) points: one color per dropped file (hash of its
+	                           // overview tag, see `COLOR_OVERVIEW_TAG_SHIFT'); the others: their colors
+	ColorModeCount = 5
 };
 
 struct CRenderingSettings {

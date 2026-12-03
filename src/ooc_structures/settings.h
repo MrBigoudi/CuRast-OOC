@@ -291,6 +291,11 @@ struct OocSimLodSettings {
     /// workers start on the files already read while the overview reads the others (initial value of
     /// the File Explorer checkbox). Off: the regular batches are created once every file is read
     static inline bool LOAD_BATCHES_DURING_OVERVIEW;
+    /// Only the overview of the dropped files goes into the octree: their overview batches are created,
+    /// sent and inserted as usual, their regular batches are never created (nothing else of them is
+    /// loaded); LOAD_BATCHES_DURING_OVERVIEW has no effect then (initial value of the File Explorer
+    /// checkbox; read once per drop, the drops made before keep loading)
+    static inline bool LOAD_OVERVIEW_ONLY;
     /// While such an overview is read, at most this many batches are loaded at once (the overview keeps
     /// the other cores and most of the disk); 0 = automatic (half of the loading threads, at least 1)
     static inline uint32_t LOADING_THREADS_DURING_OVERVIEW;
