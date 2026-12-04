@@ -2,6 +2,7 @@ build/
 build-legacy/
 assets/
 .vscode/
+run.sh
 
 libs/openvr/samples
 libs/openvr_newer

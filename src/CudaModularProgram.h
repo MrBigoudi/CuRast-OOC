@@ -410,7 +410,13 @@ struct CudaModularProgram{
 		for(auto module : modules){
 			NVJITLINK_SAFE_CALL(handle, nvJitLinkAddData(handle, NVJITLINK_INPUT_LTOIR, (void *)module->ltoir, module->ltoirSize, module->name.c_str()));
 		}
-		NVJITLINK_SAFE_CALL(handle, nvJitLinkAddFile(handle, NVJITLINK_INPUT_ANY, CUDA_DEVRTLIB));
+		
+		const char* cuda_devrtllib = std::getenv("CUDA_DEVRTLIB_PATH");
+		if(cuda_devrtllib) {
+			NVJITLINK_SAFE_CALL(handle, nvJitLinkAddFile(handle, NVJITLINK_INPUT_ANY, cuda_devrtllib));
+		} else {
+			NVJITLINK_SAFE_CALL(handle, nvJitLinkAddFile(handle, NVJITLINK_INPUT_ANY, CUDA_DEVRTLIB));
+		}
 
 		NVJITLINK_SAFE_CALL(handle, nvJitLinkComplete(handle));
 		NVJITLINK_SAFE_CALL(handle, nvJitLinkGetLinkedCubinSize(handle, &cubinSize));
