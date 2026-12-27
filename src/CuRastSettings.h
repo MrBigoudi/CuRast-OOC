@@ -5,9 +5,14 @@
 struct CuRastSettings{
 	static inline bool showBoundingBoxes = false;
 	static inline bool bruteForceRendering = false;
+	// Dataset creation: one point out of this many is drawn (-1, 0, 1: all of them)
 	static inline int32_t debugLodToRender = -1;
-	static inline int32_t voxelsPointsPerAxis = 1;
-	static inline float minPixelSpan = 64.;
+	// Level of detail of the out-of-core octree (see RenderInterface.h): largest size of a drawn voxel
+	// (pixels), share of the render cache the drawn nodes may take, prefetch (next level of detail and
+	// around the view)
+	static inline float lodVoxelPixelSize = 1.0f;
+	static inline float lodBudgetFraction = 0.75f;
+	static inline bool lodPrefetch = true;
 	// Point / voxel colors (`CColorMode' in kernels/ooc/GpuVersionInterface.h): 0 colors, 1 voxel
 	// debug colors, 2 one color per octree node, 3 one color per octree level, 4 one color per dropped
 	// file for the overview (chunk) points, the colors for the others
@@ -28,7 +33,9 @@ struct CuRastSettings{
 	// Run the hole-filling network on every frame (needs a loaded model)
 	static inline bool useNN = false;
 
+	// With the bounding boxes: also the nodes requested by the level of detail
 	static inline bool showVisibleNodes = false;
+	// Keep the level of detail of the current camera (debug: move around the cut); nothing is requested
 	static inline bool freezeVisibleNodes = false;
 
 	static inline bool enableEDL = true;

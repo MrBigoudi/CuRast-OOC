@@ -119,11 +119,14 @@ struct OocSimLodSettings {
 
     /// The maximum number of points in a leaf node
     static inline uint32_t MAX_POINTS_PER_LEAF;
+    /// The maximum number of voxels a node keeps (stored on the host, exchanged, cached for the rendering).
+    /// An inner node samples its whole subtree on a 128^3 grid: over vegetation or walls it needs many more
+    /// cells than a leaf has points. The voxels beyond are lost (`CFlagHasIncompleteVoxels'): the node then
+    /// misses whole regions of its subtree, which show as holes wherever it is drawn instead of its children
+    static inline uint32_t MAX_VOXELS_PER_NODE;
 
     /// The size of the LRU updates cache
     static inline uint32_t LRU_UPDATES_CACHE_SIZE;
-    /// The size of the LRU visibility cache
-    static inline uint32_t LRU_VISIBILITY_CACHE_SIZE;
     /// The size of the LRU cpu cache
     static inline uint32_t LRU_CPU_CACHE_SIZE;
 
@@ -136,6 +139,9 @@ struct OocSimLodSettings {
     static inline uint32_t NB_ALLOCABLE_OCCUPANCY_BRICKS;
     /// The maximum number of nodes allowed in memory
     static inline uint32_t NB_ALLOCABLE_NODES;
+
+    /// Threads reading / writing the node files of the octree update; 0 = automatic
+    static inline uint32_t DISK_IO_THREADS;
 
 
 
@@ -153,15 +159,6 @@ struct OocSimLodSettings {
     static inline uint32_t MAX_NB_BACKLOG_VOXELS;
     /// The maximum number of voxels chunk that can be exchanged at once (NB_VOXELS_PER_CHUNK voxels each)
     static inline uint32_t MAX_NB_VOXELS_CHUNKS_TO_EXCHANGE;
-    /// The points rendering budget for the visibility cache: points of the cut nodes
-    static inline uint32_t MAX_NB_RENDERED_POINTS;
-    /// The voxels rendering budget for the visibility cache: voxels of the cut nodes
-    static inline uint32_t MAX_NB_RENDERED_VOXELS;
-    /// The points rendering budget for the visibility cache: points of the large nodes (above the cut)
-    static inline uint32_t MAX_NB_RENDERED_LARGE_POINTS;
-    /// The voxels rendering budget for the visibility cache: "side" voxels of the out-of-view fallback
-    /// (voxels of the large nodes in the octants of their children outside the frustum)
-    static inline uint32_t MAX_NB_RENDERED_SIDE_VOXELS;
     /// The maximum number of Count/Split operations per update
     static inline uint32_t MAX_NB_COUNT_SPLIT_ITERATION;
 
@@ -180,7 +177,8 @@ struct OocSimLodSettings {
     static inline double DEVICE_MEMORY_RESERVE_FRACTION;
     /// Extra reserve when the point cloud filling network is used (`IS_USING_NN')
     static inline double NN_MEMORY_RESERVE_MB;
-    /// Largest share of the usable device memory given to each family of buffers
+    /// Largest share of the usable device memory given to each family of buffers (rendering: the render
+    /// cache, see RENDER_CACHE_BYTES)
     static inline double RENDERING_MEMORY_FRACTION;
     static inline double NODE_IDS_MEMORY_FRACTION;
     static inline double UPDATE_MEMORY_FRACTION;
@@ -211,42 +209,50 @@ struct OocSimLodSettings {
     /////////////////////////////////////////////////////////////////////////
     //////////////////////////////// RENDERING //////////////////////////////
     /////////////////////////////////////////////////////////////////////////
+    // See RenderInterface.h: level of detail on the device, render cache of the stored nodes, streamed
+    // from host RAM / disk. A node is always drawn whole
 
-    /// Voxel splats: every voxel is drawn as a camera-facing square of side VOXEL_SPLAT_SCALE voxel
-    /// cells, at most VOXEL_SPLAT_MAX_PIXELS pixels wide. A scale <= 0 draws one point per voxel
+    /// Device memory of the render cache (pages of the stored points / voxels of the nodes drawn), in
+    /// bytes (MB in the toml file). With DERIVE_AUTOMATIC_PROPERTIES, at most RENDERING_MEMORY_FRACTION
+    /// of the usable device memory
+    static inline uint64_t RENDER_CACHE_BYTES;
+    /// Staging buffer of an upload of the streaming (pinned host memory + as much device memory), in
+    /// bytes (MB in the toml file); RENDER_NB_UPLOAD_SLOTS of them, so that reading, transferring and
+    /// committing overlap
+    static inline uint64_t RENDER_UPLOAD_BYTES;
+    static constexpr uint32_t RENDER_NB_UPLOAD_SLOTS = 2;
+    /// Nodes requested by the level of detail per frame, at most (the most important are streamed first)
+    static inline uint32_t RENDER_MAX_REQUESTS;
+    /// Nodes visited by the level of detail per frame, at most (the parents of the nodes beyond are not
+    /// refined: coarser, never a hole)
+    static inline uint32_t LOD_MAX_NODES;
+    /// Share of the render cache the nodes drawn may take (the rest: the reserve, the prefetched nodes
+    /// and the nodes drawn recently). Beyond it the level of detail gets coarser, uniformly on screen
+    static inline double LOD_CACHE_BUDGET_FRACTION;
+    /// Share of the render cache kept free for the uploads and the eviction pass
+    static inline double LOD_CACHE_RESERVE_FRACTION;
+    /// Prefetch band around the view: the view frustum widened by this factor (1 = no prefetch outside the view)
+    static inline float LOD_GUARD_BAND;
+    /// Prefetch of the next level of detail: the children of a drawn node whose voxels are larger than this
+    /// fraction of the target (0 = no prefetch of the next level)
+    static inline float LOD_NEXT_LEVEL_FACTOR;
+    /// Largest voxel (pixels) the render cache budget may lead to: the level of detail gets coarser to fit
+    /// the budget down to that, never further (beyond, the budget is exceeded)
+    static inline float LOD_MAX_VOXEL_PIXEL_SIZE;
+    /// Node / child pairs whose coverage is checked per frame, at most (does the node's content cover the
+    /// child's? where it doesn't, the child keeps being drawn instead of the node's voxels)
+    static inline uint32_t LOD_COVERAGE_CHECKS_PER_FRAME;
+    /// Threads reading the node files for the renderer; 0 = automatic
+    static inline uint32_t STREAM_IO_THREADS;
+    /// Voxels are drawn as camera-facing squares of VOXEL_SPLAT_SCALE cells, at most VOXEL_SPLAT_MAX_PIXELS
+    /// pixels wide. With the target level of detail they are about a pixel: they are only larger while a
+    /// finer level of detail is loading (never a hole)
     static inline float VOXEL_SPLAT_SCALE;
     static inline uint32_t VOXEL_SPLAT_MAX_PIXELS;
     /// Draw the batches already on the device but not inserted in the octree yet
     static inline bool DRAW_PENDING_BATCHES;
     /// At most about this many pending points drawn per frame (strided); 0 = all of them
     static inline uint32_t PENDING_BATCHES_MAX_POINTS;
-    /// Capacity of the device copies of the evicted nodes kept drawable until the host rendering
-    /// buffers show them: a fraction of the rendering budgets, and this many eviction passes
-    static inline double EVICTION_RETAIN_BUDGET_FRACTION;
-    static inline uint32_t EVICTION_RETAIN_NB_PASSES;
-    /// Longest wait for the host rendering buffers to cover an eviction before evicting anyway
-    static inline double MAX_EVICTION_COVERAGE_WAIT_SECONDS;
-
-
-
-    /////////////////////////////////////////////////////////////////////////
-    /////////////////////////////// VISIBILITY //////////////////////////////
-    /////////////////////////////////////////////////////////////////////////
-
-    /// Fraction of the rendering budget shared equally between every visible node
-    static inline double VIS_MIN_SHARE_FRACTION;
-    /// Distance weighting of the budget: weight = (d_closest / d_node)^VIS_DISTANCE_EXPONENT
-    static inline double VIS_DISTANCE_EXPONENT;
-    /// The node distance is floored to this fraction of the node diagonal
-    static inline double VIS_DISTANCE_FLOOR_FRACTION;
-    /// Host RAM cache of the node files read by the visibility updates (bytes; MB in the toml file)
-    static inline uint64_t VIS_RAM_CACHE_MAX_BYTES;
-    /// Smallest prefix of a node file kept in the RAM cache
-    static inline uint32_t VIS_RAM_CACHE_MIN_KEEP;
-    /// Longest pause of the visibility updates while the octree update does disk work
-    static inline double VIS_MAX_PAUSE_SECONDS;
-    /// Threads reading / writing the node files of the octree update; 0 = automatic
-    static inline uint32_t DISK_IO_THREADS;
 
 
 
@@ -377,17 +383,16 @@ struct OocSimLodSettings {
     static inline bool SHOW_BOUNDING_BOXES_AT_STARTUP;
     /// Send points from batches to the GPU as well and display the complete point cloud
 	static inline bool BRUTE_FORCE_RENDERING_AT_STARTUP;
-    /// The lod to render, -1 for the dynamic selection
+    /// Dataset creation: draw one point out of this many (-1 / 0 / 1: all of them)
 	static inline int32_t DEBUG_LOD_TO_RENDER_AT_STARTUP;
-    /// The number of points per axis to draw voxels as a cube of points
-	static inline int32_t VOXELS_POINTS_PER_AXIS_AT_STARTUP;
-    /// The minimum number of pixels to condider a node large
-	static inline float MIN_PIXEL_SPAN_AT_STARTUP;
+    /// Target level of detail: the voxels drawn are at most this many pixels wide (the nodes are refined
+    /// beyond, as long as the render cache budget allows it)
+	static inline float LOD_VOXEL_PIXEL_SIZE_AT_STARTUP;
     /// Use a debug color for the voxels; the color will correspond to the level of the node
 	static inline bool USE_VOXELS_DEBUG_COLOR_AT_STARTUP;
     /// Activate the automatic free of unused GPU memory
     static inline bool USE_AUTO_FREE_OLD_OCTREE_ON_GPU_AT_STARTUP;
-    /// Use a white color for the visible nodes' bounding boxes
+    /// With the bounding boxes, also draw the boxes of the nodes requested by the level of detail
 	static inline bool DISPLAY_VISIBLE_NODES_AABB_AT_STARTUP;
     
 
@@ -410,7 +415,6 @@ struct OocSimLodSettings {
     static void init_gpu_version_buffers();
     static void init_automatic_sizing();
     static void init_rendering();
-    static void init_visibility();
     static void init_loader();
     /// Derive the buffer sizes from the available memory (see the comments in settings.cpp)
     /// Can be called several times: it always starts from the values of the toml file

@@ -30,9 +30,11 @@ namespace std {
 #include "./glm/glm/gtc/quaternion.hpp"
 
 #include "./GpuVersionInterface.h"
+#include "./RenderInterface.h"
 #include "./GpuVersionAllocator.h"
 #include "./GpuVersionGlobals.h"
 #include "./occupancy.cuh"
+#include "./renderCache.cuh"
 
 using glm::vec2;
 using glm::vec3;

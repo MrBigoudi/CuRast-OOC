@@ -12,8 +12,7 @@ MEASURE_TIMINGS = false
 
 ### Tells if need to find automatic properties
 ### When true, `init_default' (settings.cpp) derives the buffer sizes from the available memory:
-###  - reduced to fit: MAX_NB_RENDERED_*, MAX_BATCHES_PER_OCTREE_UPDATE, MAX_NB_NODES_TO_EXCHANGE, VIS_RAM_CACHE_MAX_MB,
-###    PREVIEW_POINTS_PER_REGION
+###  - reduced to fit: RENDER_CACHE_MB, MAX_BATCHES_PER_OCTREE_UPDATE, MAX_NB_NODES_TO_EXCHANGE, PREVIEW_POINTS_PER_REGION
 ###  - used as a floor: MAX_NB_NODES
 ###  - ignored (derived): LRU_UPDATES_CACHE_SIZE, NB_ALLOCABLE_*, MAX_NB_SPILLING_POINTS, MAX_NB_BACKLOG_VOXELS,
 ###    LRU_CPU_CACHE_SIZE
@@ -81,6 +80,12 @@ MAX_ATTEMPTS_BEFORE_IGNORING_MIN_VARIABLES = 24
 # MAX_POINTS_PER_LEAF = 50_000
 # MAX_POINTS_PER_LEAF = 32_768 # 2^15
 MAX_POINTS_PER_LEAF = 65_536 # 2^16
+### The maximum number of voxels a node keeps (host buffers, exchange slots, render cache entries). An inner node
+### samples its whole subtree on a 128^3 grid: over vegetation, terrain relief or walls it needs many more cells
+### than a leaf has points. Voxels beyond are lost (shown in the overlay): the node then misses whole regions of its
+### subtree, drawn as holes wherever it replaces its children. 4 x MAX_POINTS_PER_LEAF by default (8 bytes each:
+### 2 MB per node on the host); lower it if host / device memory is short, raise it if the overlay reports losses
+MAX_VOXELS_PER_NODE = 262_144
 # MAX_POINTS_PER_LEAF = 250_000
 
 ### The size of the LRU updates cache
@@ -94,20 +99,6 @@ MAX_POINTS_PER_LEAF = 65_536 # 2^16
 # LRU_UPDATES_CACHE_SIZE = 4_096
 LRU_UPDATES_CACHE_SIZE = 8_192
 # LRU_UPDATES_CACHE_SIZE = 16_384
-
-### The size of the LRU visibility cache
-# LRU_VISIBILITY_CACHE_SIZE = 1
-# LRU_VISIBILITY_CACHE_SIZE = 16
-# LRU_VISIBILITY_CACHE_SIZE = 32
-# LRU_VISIBILITY_CACHE_SIZE = 128
-# LRU_VISIBILITY_CACHE_SIZE = 256
-# LRU_VISIBILITY_CACHE_SIZE = 512
-# LRU_VISIBILITY_CACHE_SIZE = 1_024
-LRU_VISIBILITY_CACHE_SIZE = 2_048
-# LRU_VISIBILITY_CACHE_SIZE = 4_096
-# LRU_VISIBILITY_CACHE_SIZE = 8_192
-# LRU_VISIBILITY_CACHE_SIZE = 16_384
-# LRU_VISIBILITY_CACHE_SIZE = 32_768
 
 ### The size of the LRU cpu cache
 # LRU_CPU_CACHE_SIZE = 1
@@ -153,6 +144,9 @@ NB_ALLOCABLE_OCCUPANCY_BRICKS = 4_194_304
 NB_ALLOCABLE_NODES = 32_768
 # NB_ALLOCABLE_NODES = 65_536
 
+### Threads reading / writing the node files of the octree update; 0 = automatic (a quarter of the cores, 1 to 8)
+DISK_IO_THREADS = 0
+
 
 
 #########################################################################
@@ -176,34 +170,8 @@ MAX_NB_SPILLING_POINTS = 20_000_000
 MAX_NB_BACKLOG_VOXELS = 20_000_000
 
 ### The maximum number of voxels chunk that can be exchanged at once (a voxel chunk holds 2048 voxels)
-### (capped to MAX_POINTS_PER_LEAF / 2048: the host keeps at most MAX_POINTS_PER_LEAF voxels per node)
+### (capped to MAX_VOXELS_PER_NODE / 2048: the host keeps at most MAX_VOXELS_PER_NODE voxels per node)
 MAX_NB_VOXELS_CHUNKS_TO_EXCHANGE = 128
-
-### The rendering budgets (36 bytes of device memory per element: double buffering + retained evicted copies)
-### With DERIVE_AUTOMATIC_PROPERTIES they are scaled down together if they take more than RENDERING_MEMORY_FRACTION
-### The values below are the ones the automatic properties used to force
-### The points rendering budget for the visibility cache: points of the cut nodes
-# MAX_NB_RENDERED_POINTS = 5_000_000
-MAX_NB_RENDERED_POINTS = 10_000_000
-# MAX_NB_RENDERED_POINTS = 20_000_000
-# MAX_NB_RENDERED_POINTS = 25_165_824
-# MAX_NB_RENDERED_POINTS = 50_000_000
-# MAX_NB_RENDERED_POINTS = 100_000_000
-
-### The voxels rendering budget for the visibility cache: voxels of the cut nodes
-# MAX_NB_RENDERED_VOXELS = 5_000_000
-# MAX_NB_RENDERED_VOXELS = 20_000_000
-# MAX_NB_RENDERED_VOXELS = 25_165_824
-# MAX_NB_RENDERED_VOXELS = 50_000_000
-MAX_NB_RENDERED_VOXELS = 100_000_000
-
-### The points rendering budget of the large nodes (above the cut)
-MAX_NB_RENDERED_LARGE_POINTS = 5_000_000
-# MAX_NB_RENDERED_LARGE_POINTS = 8_388_608
-
-### The voxels rendering budget of the out-of-view fallback ("side" voxels of the large nodes)
-MAX_NB_RENDERED_SIDE_VOXELS = 4_194_304
-# MAX_NB_RENDERED_SIDE_VOXELS = 8_388_608
 
 ### The maximum number of Count/Split operations per update
 # MAX_NB_COUNT_SPLIT_ITERATION = 1
@@ -227,7 +195,7 @@ DEVICE_MEMORY_RESERVE_FRACTION = 0.12
 NN_MEMORY_RESERVE_MB = 3072.0
 
 ### Largest share of the usable device memory of each family of buffers (the rest goes to the octree pools)
-### Rendering buffers (the budgets are scaled down above it)
+### Rendering: the render cache and its buffers (RENDER_CACHE_MB is scaled down above it)
 RENDERING_MEMORY_FRACTION = 0.25
 ### Node ids (MAX_NB_NODES): bounds the number of nodes of the whole octree (~ the dataset size)
 NODE_IDS_MEMORY_FRACTION = 0.04
@@ -247,8 +215,11 @@ BACKLOG_VOXELS_PER_UPDATE_POINT = 1.0
 CHUNKS_FILL_RATIO = 0.75
 ### Occupancy maps (one 16 KB table per inner node) per resident node: cheap, one per resident node
 GRIDS_PER_RESIDENT_NODE = 1.0
-### Occupancy bricks (64 bytes) per resident node (a surface crossing an inner node takes ~300-500 bricks)
-OCCUPANCY_BRICKS_PER_RESIDENT_NODE = 256.0
+### Occupancy bricks (64 bytes) per resident node (a surface crossing an inner node takes ~300-500 bricks,
+### vegetation, relief and walls many more, and most resident nodes can be inner nodes). If they run out, voxels
+### are lost for good in the coarse nodes (rectangular holes when zooming out): the overlay shows the pool usage and
+### the samples dropped; raise this value if any are. While they run low, the updates cache keeps fewer nodes
+OCCUPANCY_BRICKS_PER_RESIDENT_NODE = 1024.0
 ### Share of the resident nodes counted as inner nodes when sizing the chunk pool: an inner node holds voxels,
 ### which take half the chunks of the points of a leaf. Lower = more chunks per node (safer)
 INNER_NODES_FRACTION = 0.3
@@ -276,9 +247,49 @@ SIMULATED_DEVICE_MEMORY_GB = 0.0
 #########################################################################
 ############################### RENDERING ###############################
 #########################################################################
+### The renderer draws every node whole (all its points, or all its points and voxels): a node is refined (its
+### children drawn instead of its voxels) when its voxels would be larger than LOD_VOXEL_PIXEL_SIZE_AT_STARTUP
+### pixels, and only once its children in view are on the device, so that nothing drawn ever disappears (the
+### coarser level stays until the finer one is complete). The nodes stored on the host are kept on the device in
+### a render cache, filled by the eviction pass (no transfer) and by streaming the nodes the level of detail asks
+### for (host RAM first, then the disk), the most important first
+
+### Device memory of the render cache, in MB: the larger, the finer the level of detail everywhere on screen
+### and the fewer nodes read again from the disk. With DERIVE_AUTOMATIC_PROPERTIES, at most
+### RENDERING_MEMORY_FRACTION of the usable device memory
+RENDER_CACHE_MB = 2048.0
+### Staging buffer of an upload, in MB (pinned host memory + as much device memory; 2 of them overlap the
+### reads, the transfers and the commits)
+RENDER_UPLOAD_MB = 32.0
+### Nodes requested per frame, at most (the most important first)
+RENDER_MAX_REQUESTS = 8_192
+### Nodes visited by the level of detail per frame, at most (32 + 24 bytes of device memory each)
+LOD_MAX_NODES = 1_048_576
+### Share of the render cache the drawn nodes may take; beyond it the level of detail gets coarser (uniformly
+### on screen, finest close to the camera)
+LOD_CACHE_BUDGET_FRACTION = 0.75
+### Share of the render cache kept free for the uploads and the eviction pass
+LOD_CACHE_RESERVE_FRACTION = 0.10
+### Prefetch band around the view: the view frustum widened by this factor (1.0 = no prefetch outside the view)
+LOD_GUARD_BAND = 1.3
+### Prefetch of the next level of detail: children of the drawn nodes whose voxels are larger than this fraction
+### of the target (0.0 = none)
+LOD_NEXT_LEVEL_FACTOR = 0.5
+### Largest voxel (pixels) the budget may lead to: the level of detail gets coarser to fit the budget down to that,
+### never further (beyond, the budget is exceeded; the render cache keeps some room above it)
+LOD_MAX_VOXEL_PIXEL_SIZE = 4.0
+### Coverage checks per frame, at most: do a node's voxels cover what its child draws? The voxels of a node may
+### lack parts of its subtree (dropped or capped voxels, missing occupancy bricks, ...); where they don't, the
+### child keeps being drawn instead of them (no hole when zooming out), and until a pair is checked a child drawn
+### recently is held the same way. A check reads both nodes once (up to ~2 MB); only the pairs not checked yet
+### are (when the camera shows new nodes, or while the octree changes)
+LOD_COVERAGE_CHECKS_PER_FRAME = 64
+### Threads reading the node files for the renderer; 0 = automatic (a quarter of the cores, 2 to 8)
+STREAM_IO_THREADS = 0
 
 ### Voxel splats: every voxel is drawn as a camera-facing square of side VOXEL_SPLAT_SCALE voxel cells,
-### at most VOXEL_SPLAT_MAX_PIXELS pixels wide. A scale <= 0 draws one point per voxel
+### at most VOXEL_SPLAT_MAX_PIXELS pixels wide. With the target level of detail a voxel is about a pixel:
+### the squares only show (larger) while a finer level of detail is loading, instead of a hole
 VOXEL_SPLAT_SCALE = 1.0
 VOXEL_SPLAT_MAX_PIXELS = 32
 
@@ -287,40 +298,6 @@ DRAW_PENDING_BATCHES = true
 ### At most about this many pending points drawn per frame (strided over every pending batch); 0 = all of them
 PENDING_BATCHES_MAX_POINTS = 0
 # PENDING_BATCHES_MAX_POINTS = 4_000_000
-
-### Device copies of the evicted nodes, kept drawable until the host rendering buffers show them:
-### a fraction of the rendering budgets, and this many eviction passes of MAX_NB_NODES_TO_EXCHANGE nodes
-EVICTION_RETAIN_BUDGET_FRACTION = 0.25
-EVICTION_RETAIN_NB_PASSES = 16
-### Longest wait for the host rendering buffers to cover an eviction before evicting anyway
-MAX_EVICTION_COVERAGE_WAIT_SECONDS = 5.0
-
-
-
-#########################################################################
-############################### VISIBILITY ##############################
-#########################################################################
-
-### Fraction of the rendering budget shared equally between every visible node (guaranteed minimum per node)
-VIS_MIN_SHARE_FRACTION = 0.0
-# VIS_MIN_SHARE_FRACTION = 0.1
-### Distance weighting of the budget: weight = (d_closest / d_node)^VIS_DISTANCE_EXPONENT
-### 1 = a node twice as far gets half the points, 2 = a quarter, ...
-VIS_DISTANCE_EXPONENT = 3.0
-# VIS_DISTANCE_EXPONENT = 2.0
-### The node distance is floored to this fraction of the node diagonal (the camera can be at the center)
-VIS_DISTANCE_FLOOR_FRACTION = 0.01
-
-### Host RAM cache of the node files read by the visibility updates, in MB
-### (with DERIVE_AUTOMATIC_PROPERTIES, at most 10% of the physical memory)
-VIS_RAM_CACHE_MAX_MB = 1024.0
-### Smallest prefix of a node file kept in the RAM cache (points / voxels)
-VIS_RAM_CACHE_MIN_KEEP = 1024
-
-### Longest pause of the visibility updates while the octree update reads / writes node files
-VIS_MAX_PAUSE_SECONDS = 0.5
-### Threads reading / writing the node files of the octree update; 0 = automatic (a quarter of the cores, 1 to 8)
-DISK_IO_THREADS = 0
 
 
 
@@ -465,27 +442,20 @@ SHOW_BOUNDING_BOXES_AT_STARTUP = false
 ### Send points from batches to the GPU as well and display the complete point cloud
 BRUTE_FORCE_RENDERING_AT_STARTUP = false
 
-### The lod to render, -1 for the dynamic selection
+### Dataset creation: draw one point out of this many (-1, 0 or 1: all of them)
 DEBUG_LOD_TO_RENDER_AT_STARTUP = -1
-# DEBUG_LOD_TO_RENDER_AT_STARTUP = 0
 
-### The number of points per axis to draw voxels as a cube of points
-VOXELS_POINTS_PER_AXIS_AT_STARTUP = 1
-# VOXELS_POINTS_PER_AXIS_AT_STARTUP = 8
+### Target level of detail: largest size of a drawn voxel, in pixels (also in the toolbar). 1.0: the voxels
+### look like points; larger values draw coarser nodes (less memory, fewer reads)
+LOD_VOXEL_PIXEL_SIZE_AT_STARTUP = 1.0
 
-### The minimum number of pixels to condider a node large
-# MIN_PIXEL_SPAN_AT_STARTUP = 32.0
-# MIN_PIXEL_SPAN_AT_STARTUP = 64.0
-MIN_PIXEL_SPAN_AT_STARTUP = 128.0
-# MIN_PIXEL_SPAN_AT_STARTUP = 1024.0
-
-### Use a debug color for the voxels; the color will correspond to the level of the node
+### Use the debug colors (per source: render cache, resident octree, voxels by level, coarse voxels in red, ...)
 USE_VOXELS_DEBUG_COLOR_AT_STARTUP = false
 # USE_VOXELS_DEBUG_COLOR_AT_STARTUP = true
 
 ### Activate the automatic free of unused GPU memory
 USE_AUTO_FREE_OLD_OCTREE_ON_GPU_AT_STARTUP = true
 
-### Use a white color for the visible nodes' bounding boxes
+### With the bounding boxes, also draw the boxes of the nodes requested by the level of detail
 DISPLAY_VISIBLE_NODES_AABB_AT_STARTUP = false
 # DISPLAY_VISIBLE_NODES_AABB_AT_STARTUP = true

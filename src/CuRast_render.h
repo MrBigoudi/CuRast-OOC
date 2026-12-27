@@ -837,9 +837,34 @@ void CuRast::draw(Scene* scene, vector<View> views){
 		dvlist.push_back({"    # current grids      ", format("{:40L}  ", GpuVersionUI::currentNbGrids)});
 		dvlist.push_back({"    # current points     ", format("{:40L}  ", GpuVersionUI::currentNbPoints)});
 		dvlist.push_back({"    # current voxels     ", format("{:40L}  ", GpuVersionUI::currentNbVoxels)});
-		dvlist.push_back({"    # current vis nodes  ", format("{:40L}  ", GpuVersionUI::visNbNodes)});
-		dvlist.push_back({"    # current vis points ", format("{:40L}  ", GpuVersionUI::visNbPoints)});
-		dvlist.push_back({"    # current vis voxels ", format("{:40L}  ", GpuVersionUI::visNbVoxels)});
+		{
+			// Renderer (see renderer.h): level of detail, render cache, streaming
+			const RendererStats& render_stats = OctreeRenderer::stats;
+			const CRenderStats& lod = render_stats.device;
+			const double page_mb = double(RENDER_PAGE_BYTES) / (1024.0 * 1024.0);
+			dvlist.push_back({"    # drawn nodes        ", format("{:40L}  ", lod.nb_drawn_nodes)});
+			dvlist.push_back({"    # drawn whole        ", format("{:40L}  ", lod.nb_drawn_full_nodes)});
+			dvlist.push_back({"    # drawn coarse       ", format("{:40L}  ", lod.nb_drawn_coarse_nodes)});
+			dvlist.push_back({"    # drawn forced       ", format("{:40L}  ", lod.nb_drawn_forced)});
+			dvlist.push_back({"    # deficient octants  ", format("{:40L}  ", lod.nb_deficient_octants)});
+			dvlist.push_back({"    # coverage checks    ", format("{:30L} / {:7L}  ", lod.nb_coverage_deficient, lod.nb_coverage_checks)});
+			dvlist.push_back({"    forced (MB) / scale  ", format("{:30.1f} / {:7.2f}  ", double(lod.forced_pages) * page_mb, lod.force_scale)});
+			dvlist.push_back({"    voxels lost (cap)    ", format("{:40L}  ", lod.nb_dropped_voxels)});
+			dvlist.push_back({"    samples w/o brick    ", format("{:40L}  ", lod.nb_dropped_cells)});
+			dvlist.push_back({"    bricks used / peak   ", format("{:30L} / {:7L}  ", lod.bricks_used, lod.bricks_peak)});
+			dvlist.push_back({"    bricks total         ", format("{:40L}  ", lod.bricks_total)});
+			dvlist.push_back({"    updates cache keeps  ", format("{:40L}  ", lod.updates_cache_kept)});
+			dvlist.push_back({"    # drawn points       ", format("{:40L}  ", lod.nb_drawn_points)});
+			dvlist.push_back({"    # drawn voxels       ", format("{:40L}  ", lod.nb_drawn_voxels)});
+			dvlist.push_back({"    # lod nodes visited  ", format("{:40L}  ", lod.nb_lod_nodes)});
+			dvlist.push_back({"    lod threshold (px)   ", format("{:40.1f}  ", lod.threshold)});
+			dvlist.push_back({"    cut / budget (MB)    ", format("{:30.1f} / {:7.1f}  ", double(lod.cut_pages) * page_mb, double(lod.budget_pages) * page_mb)});
+			dvlist.push_back({"    cache used (MB)      ", format("{:30.1f} / {:7.1f}  ", double(lod.nb_used_pages) * page_mb, double(lod.nb_pages) * page_mb)});
+			dvlist.push_back({"    cache entries        ", format("{:30L} / {:7L}  ", lod.nb_used_entries, lod.nb_entries)});
+			dvlist.push_back({"    # requests           ", format("{:40L}  ", lod.nb_requests)});
+			dvlist.push_back({"    # nodes streaming    ", format("{:40L}  ", render_stats.nb_nodes_in_flight)});
+			dvlist.push_back({"    streamed (MB)        ", format("{:40.1f}  ", double(render_stats.nb_uploaded_bytes) / (1024.0 * 1024.0))});
+		}
 		dvlist.push_back({"Current update:          ", format("{:40L}  ", GpuVersionUI::nbTotalUpdates)});
 		dvlist.push_back({"    # new points         ", format("{:40L}  ", GpuVersionUI::nbNewPointsThisUpdate)});
 		dvlist.push_back({"    # new voxels         ", format("{:40L}  ", GpuVersionUI::nbNewVoxelsThisUpdate)});

@@ -401,24 +401,30 @@ struct CVoxel {
 static_assert(sizeof(CVoxel) == 8, "CVoxel is meant to be 8 bytes");
 static_assert(OocSimLodSettings::GRID_SIZE_PER_DIMENSION <= 256, "CVoxel stores its cell on 8 bits per axis");
 
-/// A point once it left the device octree: what the device evicts (exchange buffers, retained copies),
-/// what the host keeps (host RAM windows, visibility RAM cache) and what the node files hold
-/// Its position is quantized on 10 bits per axis in the bounding box of its node and packed into one
-/// 32-bit integer (x | y << 10 | z << 20; bits 30-31 are reserved, 0): 8 bytes instead of 16
-/// (`CPoint'). Decoded to the centre of its cell (`decode'): the error is at most half a cell, i.e.
-/// node size / 2048 per axis, 8 times finer than the voxels of the same node (GRID_SIZE_PER_DIMENSION)
+/// A point once it left the device octree: what the device evicts (exchange buffers), what the host
+/// keeps (host RAM windows), what the node files hold and what the render cache stores (see
+/// RenderInterface.h)
+/// Its position is quantized on 21 bits per axis in the bounding box of its node and packed into one
+/// 64-bit integer (x | y << 21 | z << 42; bit 63 is reserved, 0). Decoded to the centre of its cell
+/// (`decode'): the error is at most half a cell, i.e. node size / 2^22 per axis (below the float
+/// precision of the world coordinates for any node of more than a few metres)
+/// The struct is packed on 4 bytes (`#pragma pack'): 12 bytes instead of 16 (`CPoint', or a plain
+/// 8-byte aligned uint64 + uint32). The 64-bit member is never accessed through a pointer or a
+/// reference (only by value): the compilers then read it with two 32-bit loads (checked with NVRTC)
 /// Only final points are packed: a point is quantized once, with the box of the node that keeps it
 /// for good. The points of the device chunks are still moved down to the children when their node
 /// splits, so they stay `CPoint' (full precision) until their node is evicted
 /// (`kernel_prepare_store_part_1_filling_buffers'); a node keeps its box for its whole life, so the
 /// host and the device decode with the box the point was encoded with (`relationshipMap[id].aabb' on
 /// the device, `GpuVersion::aabbsMap[id]' on the host)
+#pragma pack(push, 4)
 struct CPackedPoint {
-	static constexpr uint32_t BITS_PER_AXIS = 10;
+	static constexpr uint32_t BITS_PER_AXIS = 21;
 	static constexpr uint32_t NB_CELLS = 1u << BITS_PER_AXIS;    // per axis
 	static constexpr uint32_t AXIS_MASK = NB_CELLS - 1u;
 
-	uint32_t position = 0;
+	/// x | y << 21 | z << 42 (cells of the node's box)
+	uint64_t position = 0;
 	/// Same encoding as `CPoint::color'
 	uint32_t color = 0;
 
@@ -430,32 +436,46 @@ struct CPackedPoint {
 		const float extent = max - min;
 		float normalized = (value - min) / extent;
 		if(!(normalized > 0.0f)){ normalized = 0.0f; }     // also NaN (degenerate box)
+		// 2^21 is exact in float, and so is every cell index (< 2^24)
 		const float scaled = normalized * float(NB_CELLS);
 		if(!(scaled < float(NB_CELLS))){ return AXIS_MASK; }
 		const uint32_t cell = uint32_t(scaled);
 		return cell < AXIS_MASK ? cell : AXIS_MASK;
 	}
 
+	__device__ __forceinline__ static uint64_t packCells(uint32_t x, uint32_t y, uint32_t z){
+		return uint64_t(x & AXIS_MASK)
+			| (uint64_t(y & AXIS_MASK) << BITS_PER_AXIS)
+			| (uint64_t(z & AXIS_MASK) << (2u * BITS_PER_AXIS));
+	}
+
 	/// Quantize `point' in the box of its node
 	__device__ __forceinline__ static CPackedPoint encode(const CAABB& node_aabb, const CPoint& point){
 		CPackedPoint packed;
-		packed.position = quantizeAxis(point.position.x, node_aabb.mins.x, node_aabb.maxs.x)
-			| (quantizeAxis(point.position.y, node_aabb.mins.y, node_aabb.maxs.y) << BITS_PER_AXIS)
-			| (quantizeAxis(point.position.z, node_aabb.mins.z, node_aabb.maxs.z) << (2u * BITS_PER_AXIS));
+		packed.position = packCells(
+			quantizeAxis(point.position.x, node_aabb.mins.x, node_aabb.maxs.x),
+			quantizeAxis(point.position.y, node_aabb.mins.y, node_aabb.maxs.y),
+			quantizeAxis(point.position.z, node_aabb.mins.z, node_aabb.maxs.z)
+		);
 		packed.color = point.color;
 		return packed;
 	}
 
 	__device__ __forceinline__ glm::uvec3 getCell() const {
-		return glm::uvec3(position & AXIS_MASK, (position >> BITS_PER_AXIS) & AXIS_MASK,
-			(position >> (2u * BITS_PER_AXIS)) & AXIS_MASK);
+		const uint64_t code = position;   // by value (packed member)
+		return glm::uvec3(
+			uint32_t(code) & AXIS_MASK,
+			uint32_t(code >> BITS_PER_AXIS) & AXIS_MASK,
+			uint32_t(code >> (2u * BITS_PER_AXIS)) & AXIS_MASK
+		);
 	}
 
 	/// Centre of its cell in the box of its node (the box it was encoded with)
 	__device__ __forceinline__ glm::vec3 getPosition(const CAABB& node_aabb) const {
 		const glm::uvec3 cell = getCell();
-		const glm::vec3 cell_size = (node_aabb.maxs - node_aabb.mins) * (1.0f / float(NB_CELLS));
-		return node_aabb.mins + cell_size * (glm::vec3(cell.x, cell.y, cell.z) + glm::vec3(0.5f));
+		// (cell + 0.5) / 2^21 is exact in float: the only rounding is the one of the world position
+		const glm::vec3 normalized = (glm::vec3(cell.x, cell.y, cell.z) + glm::vec3(0.5f)) * (1.0f / float(NB_CELLS));
+		return node_aabb.mins + (node_aabb.maxs - node_aabb.mins) * normalized;
 	}
 
 	__device__ __forceinline__ CPoint decode(const CAABB& node_aabb) const {
@@ -465,8 +485,10 @@ struct CPackedPoint {
 		return point;
 	}
 };
-static_assert(sizeof(CPackedPoint) == 8, "CPackedPoint is meant to be 8 bytes");
-static_assert(3 * CPackedPoint::BITS_PER_AXIS <= 32, "CPackedPoint packs its three cells into 32 bits");
+#pragma pack(pop)
+static_assert(sizeof(CPackedPoint) == 12, "CPackedPoint is meant to be 12 bytes (64-bit position + color, packed on 4 bytes)");
+static_assert(alignof(CPackedPoint) == 4, "CPackedPoint is packed on 4 bytes");
+static_assert(3 * CPackedPoint::BITS_PER_AXIS <= 63, "CPackedPoint packs its three cells into 63 bits");
 
 /// A chunk of points of a node (linked list)
 struct CPointChunk {
@@ -514,13 +536,11 @@ enum CNodeFlagType {
 	CFlagIsUpdated,
 	CFlagToStore,
 
-	// Rendering properties
-	CFlagHasEnoughPoints,
-	CFlagHasEnoughVoxels,
-	CFlagIsLarge,
-	CFlagIsCut,
-
 	// Pads to be replaced on need
+	CFlagPad10,
+	CFlagPad11,
+	CFlagPad12,
+	CFlagPad13,
 	CFlagPad14,
 	CFlagPad15,
 	CFlagPad16,
@@ -547,26 +567,21 @@ enum CGlobalNodeFlagType {
 	CFlagIsInUpdatesCache,
 	CFlagWillBeStored,
 	CFlagHasBeenStored,
-	CFlagIsVisibleHost,
-	CFlagIsLargeHost,
-	CFlagIsCutHost,
-	CFlagWasVisibleHost,
 
-	// Cut of the host rendering buffers currently drawn (copied from `CFlagIsLargeHost' /
-	// `CFlagIsCutHost' when they are published): the device draws its resident and evicted nodes
-	// with the same cut, so that both renderers always agree (see `kernel_publish_host_cut')
-	CFlagIsLargePublished,
-	CFlagIsCutPublished,
+	// Sticky: some voxels of the node were dropped (no occupancy brick left, or more voxels than the
+	// host keeps per node: `maxPointsPerLeaf'): its voxels are an incomplete representation of its
+	// subtree. The renderer refines such a node as soon as its children are available (see
+	// `LOD_INCOMPLETE_VOXELS_BOOST' in render.cu)
+	CFlagHasIncompleteVoxels,
 
 	// Pads to be replaced on need
-	// Sticky: some voxels of the node were dropped when it was stored (the host keeps at most
-	// `maxPointsPerLeaf' voxels per node, the device sends up to `maxNbVoxelsChunksPerExchangedNode'
-	// chunks): its voxels are an incomplete representation, its children (which hold all the data
-	// behind its voxels) are drawn instead (see `isLargeForRendering' in render.cu)
-	CFlagHasIncompleteVoxels,
-	// Visibility of the published host rendering buffers (copied from `CFlagIsVisibleHost' with the
-	// cut, see `kernel_publish_host_cut'): the device draws the out-of-view fallback with it
-	CFlagIsVisiblePublished,
+	CGlobalFlagPad6,
+	CGlobalFlagPad7,
+	CGlobalFlagPad8,
+	CGlobalFlagPad9,
+	CGlobalFlagPad10,
+	CGlobalFlagPad11,
+	CGlobalFlagPad12,
 	CGlobalFlagPad13,
 	CGlobalFlagPad14,
 	CGlobalFlagPad15,
@@ -644,19 +659,6 @@ struct COctreeNode {
 	__device__ __forceinline__ bool isUpdated() const {
 		return flags & (0x01 << CFlagIsUpdated);
 	}
-	__device__ __forceinline__ void flagAsHavingEnoughPoints() {
-		flags |= (0x01 << CFlagHasEnoughPoints);
-	}
-	__device__ __forceinline__ bool hasEnoughPoints() const {
-		return flags & (0x01 << CFlagHasEnoughPoints);
-	}
-	__device__ __forceinline__ void flagAsHavingEnoughVoxels() {
-		flags |= (0x01 << CFlagHasEnoughVoxels);
-	}
-	__device__ __forceinline__ bool hasEnoughVoxels() const {
-		return flags & (0x01 << CFlagHasEnoughVoxels);
-	}
-
 	__device__ __forceinline__ uint32_t getCounterFlagMask() const {
 		uint32_t mask = (0x01 << CFlagCounter0)
 			| (0x01 << CFlagCounter1)
@@ -722,25 +724,6 @@ struct CAllocationPlan {
 
 
 
-/// A node evicted from the device and kept drawable from a device copy of its in-memory data until
-/// the published host rendering buffers show it (see `CGlobalVariables::retainedEvictedNodes')
-struct CEvictedRetainEntry {
-	CIdAABB id = CINVALID_ID;
-	uint32_t generation = 0;      // eviction pass that evicted the node
-	uint32_t points_offset = 0;   // in `retainedEvictedPoints'
-	uint32_t nb_points = 0;
-	uint32_t voxels_offset = 0;   // in `retainedEvictedVoxels'
-	uint32_t nb_voxels = 0;
-};
-
-/// A run of the rendered voxels belonging to one node (see `CGlobalVariables::renderedVoxelSegments')
-struct CVoxelSegment {
-	uint32_t first = 0;          // index of its first voxel in the rendered voxels
-	CIdAABB id = CINVALID_ID;    // its node
-};
-/// Voxels per entry of `CGlobalVariables::renderedVoxelTiles*'
-constexpr uint32_t RENDERED_VOXELS_TILE_SIZE = 1024;
-
 struct CGlobalVariables {
     ///////////////////////////////////////////////////////////////////////
     /////////////////////////// UNBOUNDED DATA ////////////////////////////
@@ -773,7 +756,7 @@ struct CGlobalVariables {
 	uint32_t maxNbResidentNodes = 0;
 	COctreeNode** packedNodes = nullptr;
 
-	/// The buffer of nodes for rendering
+	/// Depth of the resident octree (`kernel_prepare_store_part_4_updating_levels')
 	uint32_t octreeDepth = 0;
 
 	/// Scratch buffers: `temporaryIdBuffer' is indexed by node id (`maxNbConcurrentNodes'),
@@ -818,8 +801,8 @@ struct CGlobalVariables {
 	/// Voxels of the evicted nodes (device -> host)
 	CVoxel** exchangedVoxels = nullptr;
 	/// Voxels of the loaded nodes (host -> device): only their cells are used, to rebuild the
-	/// occupancy grids (`kernel_fill_new_grids'); the voxels themselves stay on the host. Separate from
-	/// `exchangedVoxels', which keeps the last evicted pass drawable (see `kernel_draw_evicted_nodes')
+	/// occupancy grids (`kernel_fill_new_grids'); the voxels themselves stay on the host (the renderer
+	/// gets them through the render cache, see RenderInterface.h)
 	CVoxel** exchangedLoadedVoxels = nullptr;
 
 	bool isDoneLoading = true;
@@ -834,6 +817,8 @@ struct CGlobalVariables {
 	uint32_t maxNbOccupancyReturnedBricks = 0;
 	/// Diagnostics: bricks the returned list could not hold (leaked), cells not recorded (pool empty)
 	uint32_t nbOccupancyBricksLeaked = 0;
+	/// Voxel samples not recorded for lack of a brick (a point counts once per node it fails in): the
+	/// voxels of those cells are lost for good in those nodes, drawn as rectangular holes
 	uint32_t nbOccupancyCellsDropped = 0;
 
 	/// Occupancy maps to refill from the voxels of loaded nodes (at most `maxNbGridsToInit': the map
@@ -854,98 +839,11 @@ struct CGlobalVariables {
 
 
 
-	///////////////////////////////////////////////////////////////////////
-    ////////////////////////////// RENDERING //////////////////////////////
-    ///////////////////////////////////////////////////////////////////////
-	uint32_t maxNbRenderedPoints = 0;
-	uint32_t maxNbRenderedVoxels = 0;
-	uint32_t nbRenderedPoints = 0;
-	uint32_t nbRenderedPoints2 = 0;
-	CPoint* renderedPoints = nullptr;
-	CPoint* renderedPoints2 = nullptr;
-	uint32_t nbRenderedVoxels = 0;
-	uint32_t nbRenderedVoxels2 = 0;
-	CVoxel* renderedVoxels = nullptr;
-	CVoxel* renderedVoxels2 = nullptr;
-	/// Node of every rendered voxel: a voxel only holds its cell, its position needs the bounding box
-	/// of its node. The host packs the voxels of a node contiguously, so the map is a list of segments
-	/// (first voxel, node), sorted by first voxel, one per node drawn: `renderedVoxelSegments*'.
-	/// To find the segment of voxel i without searching the whole list, `renderedVoxelTiles*[t]' is
-	/// the segment holding voxel t * RENDERED_VOXELS_TILE_SIZE (see `findRenderedVoxelNode')
-	/// Same double buffering as the voxels (`isUsingSecondRenderingBuffer')
-	uint32_t maxNbRenderedVoxelSegments = 0;     // min(maxNbConcurrentNodes, maxNbRenderedVoxels)
-	uint32_t nbRenderedVoxelSegments = 0;
-	uint32_t nbRenderedVoxelSegments2 = 0;
-	CVoxelSegment* renderedVoxelSegments = nullptr;
-	CVoxelSegment* renderedVoxelSegments2 = nullptr;
-	uint32_t* renderedVoxelTiles = nullptr;      // ceil(maxNbRenderedVoxels / RENDERED_VOXELS_TILE_SIZE)
-	uint32_t* renderedVoxelTiles2 = nullptr;
-	/// Node of every rendered point, same layout as the voxels (the host packs the points of a node
-	/// contiguously too): only read by the "per node" / "per level" color modes, a point holds its
-	/// world position already. Same tile size (`RENDERED_VOXELS_TILE_SIZE')
-	uint32_t maxNbRenderedPointSegments = 0;     // min(maxNbConcurrentNodes, maxNbRenderedPoints)
-	uint32_t nbRenderedPointSegments = 0;
-	uint32_t nbRenderedPointSegments2 = 0;
-	uint32_t paddingRenderedPointSegments = 0;   // keeps the members below at the same alignment
-	CVoxelSegment* renderedPointSegments = nullptr;
-	CVoxelSegment* renderedPointSegments2 = nullptr;
-	uint32_t* renderedPointTiles = nullptr;      // ceil(maxNbRenderedPoints / RENDERED_VOXELS_TILE_SIZE)
-	uint32_t* renderedPointTiles2 = nullptr;
-
-	uint32_t totalNbNodesForVisibility = 0;
-	uint32_t nbNodesExchangedVisPoints = 0;
-	uint32_t nbNodesExchangedVisVoxels = 0;
-	bool isUsingSecondRenderingBuffer = false;
-	uint32_t curNbVisNode = 0;
-
-	/// Last evicted batch, still drawn from the exchange buffers (`exchangedPoints' / `exchangedVoxels',
-	/// only overwritten by the next eviction pass) until the published host rendering buffers show it
-	uint32_t nbEvictedNodes = 0;               // valid slots of the last eviction pass
-	CIdAABB* evictedNodesIds = nullptr;        // node id of each exchange slot
-	uint32_t* evictedNodesNbPoints = nullptr;  // points in `exchangedPoints[slot]'
-	uint32_t* evictedNodesNbVoxels = nullptr;  // voxels in `exchangedVoxels[slot]'
-	/// Generation of the last eviction pass (written by the host) and latest generation the published
-	/// host rendering buffers show (written by the host when it publishes them): the evicted batch is
-	/// drawn while `evictionGeneration > coveredEvictionGeneration'
-	uint32_t evictionGeneration = 0;
-	uint32_t coveredEvictionGeneration = 0;
-
-	/// Older evicted batches: the exchange buffers only hold the last eviction pass, so every pass also
-	/// copies the evicted nodes the device was drawing (large or cut in the published cut, or created
-	/// since it) into these buffers. They are drawn while their generation is not covered, so a new
-	/// eviction pass does not have to wait for the previous one to be covered.
-	/// Append-only, emptied when every generation is covered (`kernel_reset_evicted_retain'). When full
-	/// (`retainOverflowGeneration'), the host makes the next pass wait for the coverage instead
-	uint32_t maxNbRetainedEvictedNodes = 0;
-	uint32_t maxNbRetainedEvictedPoints = 0;
-	uint32_t maxNbRetainedEvictedVoxels = 0;
-	uint32_t nbRetainedEvictedNodes = 0;     // may exceed the capacity (overflow): min() when reading
-	uint32_t nbRetainedEvictedPoints = 0;    // idem
-	uint32_t nbRetainedEvictedVoxels = 0;    // idem
-	uint32_t retainOverflowGeneration = 0;   // latest generation that did not fit entirely, 0 if none
-	CEvictedRetainEntry* retainedEvictedNodes = nullptr;
-	CPackedPoint* retainedEvictedPoints = nullptr;   // copies of `exchangedPoints' (packed)
-	CVoxel* retainedEvictedVoxels = nullptr;
-
-	/// Number of nodes covered by the published cut (`CFlagIsLargePublished' / `CFlagIsCutPublished'):
-	/// the nodes created after it are only on the device and keep the live cut (current camera)
-	uint32_t publishedNbNodes = 0;
-	
-	CIdAABB* exchangedAABBIndicesVisPoints = nullptr;
-	CIdAABB* exchangedAABBIndicesVisPointsTmp = nullptr;
-	float* exchangedAABBIndicesVisPointsScreenSpaceSize = nullptr;
-	CIdAABB* exchangedAABBIndicesVisVoxels = nullptr;
-	CIdAABB* exchangedAABBIndicesVisVoxelsTmp = nullptr;
-	float* exchangedAABBIndicesVisVoxelsScreenSpaceSize = nullptr;
-
-	/// Out-of-view fallback ("Vox"): a large visible node whose children are not all visible draws,
-	/// instead of its non-visible children, its own voxels lying in their octants (see part 3 in
-	/// render.cu). The cut never reaches these children, so nothing else draws their region.
-	/// Child mask of every node (bit i: `children[i]' exists and is not visible), 0 for nodes not in Vox
-	uint8_t* visVoxChildMask = nullptr;
-	/// Child mask of every entry of `exchangedAABBIndicesVisVoxels' (gathered after the sort,
-	/// 0: every voxel of the node is drawn, i.e. a cut node)
-	uint8_t* exchangedVisVoxelsChildMasks = nullptr;
+	/// The spilled points of the update in progress are out of their former node and not inserted in
+	/// their new leaves yet (set by `kernel_simlod_count_split_part_4_reset', cleared once they are
+	/// inserted): the renderer draws them from `spilledPoints' meanwhile (see `kernel_draw_spilled_points'
+	/// in render.cu), so that no point already drawn disappears while an update is split over frames
+	bool areSpilledPointsPending = false;
 
 
 
@@ -953,6 +851,10 @@ struct CGlobalVariables {
     ///////////////////////////// LRU CACHES //////////////////////////////
     ///////////////////////////////////////////////////////////////////////
     uint32_t updatesCacheSize = 0;
+    /// Nodes the updates cache keeps (<= updatesCacheSize): lowered while the occupancy bricks run low,
+    /// so that the eviction gives bricks back before the next update needs them (see
+    /// `kernel_update_updates_cache_part_3_prefix_sum')
+    uint32_t updatesCacheKept = 0;
     CIdAABB* updatesCache = nullptr;
 	
 
@@ -982,6 +884,7 @@ struct CGlobalVariables {
     uint32_t* backlogVoxelsNodes = nullptr;   // resident node index (`packedNodes') of each voxel
 
 	uint32_t maxPointsPerLeaf = 0;
+	uint32_t maxVoxelsPerNode = 0;     // voxels a node keeps at most (`MAX_VOXELS_PER_NODE')
 
 
 
@@ -1101,7 +1004,8 @@ enum SentBatchState {
 /// one mode at a time)
 enum CColorMode : uint32_t {
 	ColorModeOriginal = 0,     // the colors of the points / voxels
-	ColorModeVoxelDebug = 1,   // debug colors: voxels by level, points by source (cache, pending, preview)
+	ColorModeVoxelDebug = 1,   // debug colors per source: render cache, resident octree, voxels at the target
+	                           // size or larger (fallback while loading), pending / preview / overview points
 	ColorModeNode = 2,         // one color per octree node (hash of its id)
 	ColorModeLevel = 3,        // one color per octree level
 	ColorModeOverviewFile = 4, // overview (chunk) points: one color per dropped file (hash of its
@@ -1130,14 +1034,19 @@ struct COverviewMeshTriangle {
 };
 static_assert(sizeof(COverviewMeshTriangle) == 12, "COverviewMeshTriangle is meant to be 12 bytes");
 
+/// How the elements are drawn (passed by value to every draw kernel of render.cu); the level of detail
+/// has its own settings (`CLodSettings' in RenderInterface.h)
 struct CRenderingSettings {
-	int32_t debug_lod_to_render = -1;
 	uint32_t color_mode = ColorModeOriginal;   // `CColorMode'
-	uint32_t min_pixel_span = 0;
-	uint32_t voxels_nb_points_per_axis = 0;
+	/// Also draw into the lower levels of the pyramid (read by the hole-filling network)
 	bool use_multiscale = false;
 	static constexpr uint32_t NB_PYRAMID_LEVELS = 4;
+	/// Dataset creation: only one element out of this many is drawn (1: all of them)
 	uint32_t draw_every_x_points = 1;
+	/// Voxels drawn as camera-facing squares of `voxel_splat_scale' cells, at most this many pixels
+	/// wide (they are only larger than a pixel while a finer level of detail is still loading)
+	float voxel_splat_scale = 1.0f;
+	uint32_t voxel_splat_max_pixels = 32;
 };
 
 

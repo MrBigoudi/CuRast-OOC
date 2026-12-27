@@ -8,7 +8,7 @@
 ////////////////////////////// HELPER FUNCTIONS ///////////////////////////////
 ///////////////////////////////////////////////////////////////////////////////
 
-/// `.points' (`CPackedPoint', 8 bytes each: position packed in the box of the node + color) or
+/// `.points' (`CPackedPoint', 12 bytes each: position packed on 3 x 21 bits in the box of the node + color) or
 /// `.voxels' (`CVoxel', 8 bytes each: cell + color; the cells
 /// are also the occupancy grid of the node, there is no separate `.grid' file anymore)
 /// There is no `.node' file anymore either: the properties of a stored node live in RAM
@@ -32,6 +32,12 @@ struct ChunkSerializable {
     static void deserialize(
         const std::string& filepath, TElement* elements,
         uint32_t nb_elements, const std::string& msg
+    );
+    /// Read the elements [first, first + nb_elements) of the file into `elements' (renderer streaming);
+    /// returns how many were read (fewer if the file is shorter, 0 if it can't be opened)
+    template <typename TElement>
+    static uint32_t readRange(
+        const std::string& filepath, uint32_t first, uint32_t nb_elements, TElement* elements
     );
 };
 

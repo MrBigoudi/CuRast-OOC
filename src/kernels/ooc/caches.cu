@@ -90,11 +90,27 @@ void kernel_update_updates_cache_part_3_prefix_sum(){
     // printf("kernel_update_updates_cache_part_3_prefix_sum\n");
 
     uint32_t nb_ordered_nodes = globalVariables.nbOrderedNodes;
-    uint32_t cache_size = globalVariables.updatesCacheSize;
-    uint32_t loop_cap = min(nb_ordered_nodes, cache_size);
+    uint32_t cache_size = globalVariables.updatesCacheSize;   // layout of the buffer
+
+    // Occupancy bricks running low: keep fewer nodes (the eviction pass right after gives their bricks
+    // back), so that the next updates find bricks for their voxels instead of dropping them (a dropped
+    // voxel is lost for good: a rectangular hole in a coarse node). Back up slowly once they are plenty
+    const CAllocatorPool<COccupancyBrick>* bricks = globalAllocator.bricksAllocator;
+    const float bricks_used = float(bricks->nb_allocated_elements) / float(max(bricks->CAPACITY, 1u));
+    uint32_t kept = globalVariables.updatesCacheKept;
+    if(kept == 0 || kept > cache_size){ kept = cache_size; }
+    const uint32_t min_kept = min(cache_size, 64u);
+    if(bricks_used > 0.80f){
+        kept = max(kept - max(kept / 8u, 1u), min_kept);
+    } else if(bricks_used < 0.60f){
+        kept = min(kept + max(kept / 16u, 1u), cache_size);
+    }
+    globalVariables.updatesCacheKept = kept;
+
+    uint32_t loop_cap = min(nb_ordered_nodes, kept);
     uint32_t scan_cpt = loop_cap;
 
-    if(scan_cpt < cache_size){
+    if(scan_cpt < kept){
         // Prefix scan
         for(uint32_t i = 0; i < cache_size; i++){
             CIdAABB cur_id = globalVariables.updatesCache[i];
@@ -103,7 +119,7 @@ void kernel_update_updates_cache_part_3_prefix_sum(){
                 globalVariables.setFlag(cur_id, CFlagIsInUpdatesCache);
                 globalVariables.updatesCache[cache_size + scan_cpt] = cur_id;
                 scan_cpt++;
-                if(scan_cpt == cache_size){break;}
+                if(scan_cpt == kept){break;}
             }
         }
 
@@ -121,11 +137,21 @@ void kernel_update_updates_cache_part_3_prefix_sum(){
         globalVariables.setFlag(cur_id, CFlagIsInUpdatesCache);
         globalVariables.updatesCache[i] = cur_id;
     }
+
+    // The rest is empty (the cache may keep fewer nodes than before: the others are evicted)
+    for(uint32_t i = max(scan_cpt, loop_cap); i < cache_size; i++){
+        if(globalVariables.updatesCache[i] == CINVALID_ID){break;}
+        globalVariables.updatesCache[i] = CINVALID_ID;
+    }
 }
 
 
 
 /// Run on floor("NB SMs" * "Max threads per SM" / "Max threads per block") blocks of size "Max threads per block"
+/// One block per resident node: the nodes leaving the updates cache are packed into the exchange
+/// buffers (device -> host) and deleted. What they send to the host is also appended to their render
+/// cache entry, on the device (see RenderInterface.h): a node drawn when it is evicted stays complete,
+/// without any transfer
 extern "C" __global__
 void kernel_prepare_store_part_1_filling_buffers(){
     auto grid = cg::this_grid();
@@ -136,18 +162,15 @@ void kernel_prepare_store_part_1_filling_buffers(){
     uint32_t thread_id = block.thread_rank();
     uint32_t nb_threads_per_block = block.num_threads();
 
-    // if(block_id == 0 && thread_id == 0){
-    //     printf("kernel_prepare_store_part_1_filling_buffers\n");
-    // }
-
     const uint32_t MAX_NB_VOXELS = globalVariables.maxNbVoxelsChunksPerExchangedNode * OocSimLodSettings::NB_VOXELS_PER_CHUNK;
     __shared__ uint32_t shExchangedIndex;
-    // Copy of the node kept drawable after this pass (see `CGlobalVariables::retainedEvictedNodes')
-    __shared__ bool shIsRetained;
-    __shared__ uint32_t shRetainPointsOffset;
-    __shared__ uint32_t shRetainNbPoints;
-    __shared__ uint32_t shRetainVoxelsOffset;
-    __shared__ uint32_t shRetainNbVoxels;
+    __shared__ uint32_t shNbVoxels;          // voxels sent
+    // Render cache entry receiving the same data (RENDER_INVALID: none)
+    __shared__ uint32_t shEntry;
+    __shared__ uint32_t shEntryFirstPoint;
+    __shared__ uint32_t shEntryNbPoints;
+    __shared__ uint32_t shEntryFirstVoxel;
+    __shared__ uint32_t shEntryNbVoxels;
 
     for(uint32_t node_index = block_id; node_index < globalVariables.curNbNodes; node_index += nb_blocks){
 
@@ -187,123 +210,109 @@ void kernel_prepare_store_part_1_filling_buffers(){
                 break; // To avoid skipping thread sync
             }
 
-            // Storing node properties
-            globalVariables.exchangedAABBIndices[shExchangedIndex] = aabb_index;
-            globalVariables.exchangedAABBParentsIndices[shExchangedIndex] = globalVariables.relationshipMap[aabb_index].parent;
-
             const CAABB aabb = globalVariables.relationshipMap[aabb_index].aabb;
-            globalVariables.exchangedAABBs[shExchangedIndex] = aabb;
-            globalVariables.exchangedChildrenIds[shExchangedIndex] = node->children_ids;
-            globalVariables.exchangedPointsCounters[shExchangedIndex] = (node->points_counter - node->points_last_stored);
-            globalVariables.exchangedVoxelsCounters[shExchangedIndex] = min(MAX_NB_VOXELS, node->voxels_counter);
 
-            // Snapshot of the slot, to keep drawing the node from the exchange buffers after its
-            // deletion (the next load overwrites `exchangedAABBIndices' and the counters above, not
-            // the points / voxels buffers): see `kernel_draw_evicted_nodes'
-            globalVariables.evictedNodesIds[shExchangedIndex] = aabb_index;
-            globalVariables.evictedNodesNbPoints[shExchangedIndex] = (node->points_counter - node->points_last_stored);
-            globalVariables.evictedNodesNbVoxels[shExchangedIndex] = min(MAX_NB_VOXELS, node->voxels_counter);
-
-            // Only one thread: these are non-atomic read-modify-writes (they used to run on every
-            // thread of the block, so the counters were increased several times)
+            // Only one thread: these are non-atomic read-modify-writes
             if(thread_id == 0){
                 CGlobalVariables::Relationship& relationship = globalVariables.relationshipMap[aabb_index];
-                relationship.points_stored += (node->points_counter - node->points_last_stored);
-                relationship.voxels_stored += min(MAX_NB_VOXELS, node->voxels_counter);
 
-                // The host keeps min(maxPointsPerLeaf, sum of the voxels sent) voxels per node (their
-                // cells are the occupancy of the node), and only MAX_NB_VOXELS can be sent at once:
-                // beyond that, the voxels (and their cells) are lost for good, the node must be refined
-                // instead
-                if(node->voxels_counter > MAX_NB_VOXELS
-                    || relationship.voxels_stored > globalVariables.maxPointsPerLeaf
-                ){
+                // Points: every point of its chunks (all full but the last one)
+                uint32_t nb_points = 0;
+                for(const CPointChunk* c = node->points; c; c = c->next){ nb_points += c->size; }
+                // Voxels: the host keeps at most `maxVoxelsPerNode' voxels per node, and at most
+                // MAX_NB_VOXELS can be sent at once. The device counts exactly what it sends, so that
+                // its stored counts always match the host data (the render cache relies on it).
+                // The voxels beyond are lost for good (incomplete voxels: counted, see the overlay)
+                const uint32_t voxels_room = (relationship.voxels_stored < globalVariables.maxVoxelsPerNode)
+                    ? globalVariables.maxVoxelsPerNode - relationship.voxels_stored : 0u;
+                const uint32_t nb_voxels = min(min(MAX_NB_VOXELS, node->voxels_counter), voxels_room);
+                if(nb_voxels < node->voxels_counter){
                     globalVariables.setFlagSync(aabb_index, CFlagHasIncompleteVoxels);
+                    atomicAdd(&renderCache.nbDroppedVoxels, node->voxels_counter - nb_voxels);
                 }
+
+                // Storing node properties
+                globalVariables.exchangedAABBIndices[shExchangedIndex] = aabb_index;
+                globalVariables.exchangedAABBParentsIndices[shExchangedIndex] = relationship.parent;
+                globalVariables.exchangedAABBs[shExchangedIndex] = aabb;
+                globalVariables.exchangedChildrenIds[shExchangedIndex] = node->children_ids;
+                globalVariables.exchangedPointsCounters[shExchangedIndex] = nb_points;
+                globalVariables.exchangedVoxelsCounters[shExchangedIndex] = nb_voxels;
+
+                // Render cache: append what is sent to the entry of the node if it holds the whole stored
+                // part so far (it stays complete), or create its entry if nothing was stored before and
+                // the node was drawn recently (it would disappear from the screen otherwise). An entry not
+                // drawn recently only grows while pages are plentiful (the drawn nodes come first)
+                const uint32_t frame = renderCache.frame;
+                const bool is_recent = renderCache.drawnFrameOfNode[aabb_index] + renderCache.recentFrames >= frame;
+                uint32_t entry = renderCache.entryOfNode[aabb_index];
+                bool can_append = false;
+                if(entry != RENDER_INVALID){
+                    const CRenderEntry& e = renderCache.entries[entry];
+                    can_append = e.nb_points == relationship.points_stored
+                        && e.nb_voxels == relationship.voxels_stored
+                        && (is_recent || renderCache.nbFreePages > renderCache.lowWatermarkPages);
+                } else if(is_recent && relationship.points_stored == 0 && relationship.voxels_stored == 0
+                    && (nb_points > 0 || nb_voxels > 0)
+                ){
+                    entry = renderAllocEntry(aabb_index, renderCache.drawnFrameOfNode[aabb_index]);
+                    can_append = (entry != RENDER_INVALID);
+                }
+                uint32_t entry_nb_points = nb_points;
+                uint32_t entry_nb_voxels = nb_voxels;
+                if(can_append){
+                    can_append = renderReserveAppend(entry, relationship.points_stored, entry_nb_points,
+                        relationship.voxels_stored, entry_nb_voxels);
+                }
+                shEntry = can_append ? entry : RENDER_INVALID;
+                shEntryFirstPoint = relationship.points_stored;
+                shEntryNbPoints = entry_nb_points;
+                shEntryFirstVoxel = relationship.voxels_stored;
+                shEntryNbVoxels = entry_nb_voxels;
+
+                relationship.points_stored += nb_points;
+                relationship.voxels_stored += nb_voxels;
+                shNbVoxels = nb_voxels;
             }
+            __syncthreads();
 
             CPackedPoint* exchanged_points = globalVariables.exchangedPoints[shExchangedIndex];
             CVoxel* exchanged_voxels = globalVariables.exchangedVoxels[shExchangedIndex];
 
             // Storing node points: they are final in this node from now on (a node that splits later
             // keeps its stored points), so they are packed in its box here, once (see `CPackedPoint')
-            CPointChunk* cur_chunk = node->points;
-            uint32_t cur_point_index = thread_id;
-            while(cur_chunk){
-                for(uint32_t i = thread_id; i < cur_chunk->size; i += nb_threads_per_block){
-                    const CPoint& cur_point = cur_chunk->points[i];
-                    exchanged_points[cur_point_index] = CPackedPoint::encode(aabb, cur_point);
-                    cur_point_index += nb_threads_per_block;
+            uint32_t base = 0;
+            for(const CPointChunk* c = node->points; c; base += c->size, c = c->next){
+                for(uint32_t i = thread_id; i < c->size; i += nb_threads_per_block){
+                    exchanged_points[base + i] = CPackedPoint::encode(aabb, c->points[i]);
                 }
-                cur_chunk = cur_chunk->next;
             }
 
             // Storing node voxels (their cells are also the occupancy of the node: no grid indices)
-            uint32_t base = 0;
-            for(CVoxelChunk* c = node->voxels; c && base < MAX_NB_VOXELS; base += c->size, c = c->next){
-                uint32_t n = min(c->size, MAX_NB_VOXELS - base);
+            base = 0;
+            for(const CVoxelChunk* c = node->voxels; c && base < shNbVoxels; base += c->size, c = c->next){
+                const uint32_t n = min(c->size, shNbVoxels - base);
                 for(uint32_t i = thread_id; i < n; i += nb_threads_per_block){
                     exchanged_voxels[base + i] = c->voxels[i];
                 }
             }
 
-            // Keep a device copy of what the device was drawing of this node, so that it stays drawn
-            // after the next pass overwrites the exchange buffers, until the published host
-            // buffers show it (see `kernel_draw_evicted_nodes'). Only the nodes of the published cut
-            // (large or cut, or created since it): the others are not drawn by the device anyway
-            if(thread_id == 0){
-                shIsRetained = false;
-                const bool is_drawn = (aabb_index >= globalVariables.publishedNbNodes)
-                    || globalVariables.getFlag(aabb_index, CFlagIsLargePublished)
-                    || globalVariables.getFlag(aabb_index, CFlagIsCutPublished);
-                const uint32_t nb_points = node->points_counter - node->points_last_stored;
-                const uint32_t nb_voxels = min(MAX_NB_VOXELS, node->voxels_counter);
-                if(is_drawn && (nb_points > 0 || nb_voxels > 0)){
-                    // The host increments `evictionGeneration' once this pass is packed
-                    const uint32_t generation = globalVariables.evictionGeneration + 1;
-                    bool is_complete = false;
-                    const uint32_t entry_index = __nv_atomic_fetch_add(&globalVariables.nbRetainedEvictedNodes, 1, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-                    if(entry_index < globalVariables.maxNbRetainedEvictedNodes){
-                        const uint32_t points_offset = __nv_atomic_fetch_add(&globalVariables.nbRetainedEvictedPoints, nb_points, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-                        const uint32_t voxels_offset = __nv_atomic_fetch_add(&globalVariables.nbRetainedEvictedVoxels, nb_voxels, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-                        const bool points_fit = uint64_t(points_offset) + nb_points <= globalVariables.maxNbRetainedEvictedPoints;
-                        const bool voxels_fit = uint64_t(voxels_offset) + nb_voxels <= globalVariables.maxNbRetainedEvictedVoxels;
-                        is_complete = points_fit && voxels_fit;
+            __syncthreads(); // The exchange slot is complete
 
-                        // Always written (the entry index is taken): what does not fit is dropped
-                        CEvictedRetainEntry entry = {};
-                        entry.id = aabb_index;
-                        entry.generation = generation;
-                        entry.points_offset = points_offset;
-                        entry.nb_points = points_fit ? nb_points : 0;
-                        entry.voxels_offset = voxels_offset;
-                        entry.nb_voxels = voxels_fit ? nb_voxels : 0;
-                        globalVariables.retainedEvictedNodes[entry_index] = entry;
-
-                        shIsRetained = (entry.nb_points > 0 || entry.nb_voxels > 0);
-                        shRetainPointsOffset = points_offset;
-                        shRetainNbPoints = entry.nb_points;
-                        shRetainVoxelsOffset = voxels_offset;
-                        shRetainNbVoxels = entry.nb_voxels;
-                    }
-                    if(!is_complete){
-                        __nv_atomic_max(&globalVariables.retainOverflowGeneration, generation, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-                    }
+            // Same data into the render cache entry (appended after its stored part)
+            if(shEntry != RENDER_INVALID){
+                for(uint32_t i = thread_id; i < shEntryNbPoints; i += nb_threads_per_block){
+                    *renderEntryPoint(shEntry, shEntryFirstPoint + i) = exchanged_points[i];
                 }
-            }
-            __syncthreads(); // The exchange slot is complete and the retain decision is shared
-            if(shIsRetained){
-                CPackedPoint* retained_points = globalVariables.retainedEvictedPoints + shRetainPointsOffset;
-                for(uint32_t i = thread_id; i < shRetainNbPoints; i += nb_threads_per_block){
-                    retained_points[i] = exchanged_points[i];
-                }
-                CVoxel* retained_voxels = globalVariables.retainedEvictedVoxels + shRetainVoxelsOffset;
-                for(uint32_t i = thread_id; i < shRetainNbVoxels; i += nb_threads_per_block){
-                    retained_voxels[i] = exchanged_voxels[i];
+                for(uint32_t i = thread_id; i < shEntryNbVoxels; i += nb_threads_per_block){
+                    *renderEntryVoxel(shEntry, shEntryFirstVoxel + i) = exchanged_voxels[i];
                 }
             }
 
             __syncthreads(); // Needed to sync before deletion
+            if(thread_id == 0 && shEntry != RENDER_INVALID){
+                renderPublishAppend(shEntry, shEntryFirstPoint + shEntryNbPoints, shEntryFirstVoxel + shEntryNbVoxels);
+            }
             // Occupancy bricks back to their pool, zeroed, by the whole block (no brick is popped in
             // this kernel); thread 0 then gives the emptied map back with the node
             if(node->occupancy){
@@ -360,20 +369,6 @@ void kernel_prepare_store_part_2_resetting_children(){
             }
         }
 
-        // Check its points / voxels counters
-        // Check if more than X% of the node's total points are available
-        const float X_POINTS = 50.;
-        uint32_t threshold_points = uint32_t(float(node->points_counter) * (X_POINTS * 0.01));
-        uint32_t available_points = (node->points_counter - node->points_last_stored);
-        if(available_points >= threshold_points){
-            node->flagAsHavingEnoughPoints();
-        }
-        const float X_VOXELS = 50.;
-        uint32_t threshold_voxels = uint32_t(float(node->voxels_counter + node->voxels_last_stored) * (X_VOXELS * 0.01));
-        uint32_t available_voxels = node->voxels_counter;
-        if(available_voxels >= threshold_voxels){
-            node->flagAsHavingEnoughVoxels();
-        }
     }
 }
 
@@ -418,14 +413,6 @@ void kernel_prepare_store_part_3_pack_nodes(){
     globalVariables.curNbNodes = nb_nodes;
     globalVariables.octreeDepth = 0;
     globalVariables.batchesToAddBottomUpCount = 0;
-
-    // Slots of this eviction pass (written by `kernel_prepare_store_part_1_filling_buffers'); when
-    // nothing was evicted, the slots are untouched and the previous batch stays valid
-    // (the host increments `evictionGeneration' under the same condition)
-    const uint32_t nb_evicted = min(globalVariables.nbNodesExchanged, globalVariables.maxNbNodesExchanged);
-    if(nb_evicted > 0){
-        globalVariables.nbEvictedNodes = nb_evicted;
-    }
 }
 
 
@@ -558,19 +545,6 @@ void kernel_prepare_store_part_0_check_stored(){
             globalVariables.unsetFlag(i, CFlagWillBeStored);
         }
     }
-}
-
-
-
-/// Empty the retained evicted nodes once every eviction generation is covered by the published host
-/// rendering buffers (launched by the host when it publishes them). Single thread
-extern "C" __global__
-void kernel_reset_evicted_retain(){
-    if(globalVariables.coveredEvictionGeneration < globalVariables.evictionGeneration){return;}
-    globalVariables.nbRetainedEvictedNodes = 0;
-    globalVariables.nbRetainedEvictedPoints = 0;
-    globalVariables.nbRetainedEvictedVoxels = 0;
-    globalVariables.retainOverflowGeneration = 0;
 }
 
 

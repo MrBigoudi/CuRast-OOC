@@ -198,45 +198,46 @@ void CuRast::makeToolbar(){
 				}
 				#endif
 
-				{ // Rendering budgets, changed on demand (see `GpuVersion::renderingBudgets')
-					// Shown in millions; a budget never goes above the capacity allocated at startup
-					// (the size of the host rendering buffers), the next visibility update uses it
-					auto budgetSlider = [&](const char* label, uint32_t& value, uint32_t capacity, const char* tooltip){
-						float millions = float(std::min(value, capacity)) / 1'000'000.0f;
-						const float max_millions = float(capacity) / 1'000'000.0f;
-						ImGui::SetNextItemWidth(150.0f);
-						ImGui::BeginDisabled(capacity == 0);
-						if(ImGui::SliderFloat(label, &millions, 0.0f, max_millions, "%.2f M", ImGuiSliderFlags_AlwaysClamp)){
-							// (the end of the slider is exactly the capacity, whatever the float rounding)
-							const double requested = (millions >= max_millions) ? double(capacity) : std::round(double(millions) * 1'000'000.0);
-							value = static_cast<uint32_t>(std::clamp(requested, 0.0, double(capacity)));
-						}
-						ImGui::EndDisabled();
-						if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
-							ImGui::SetTooltip("%s\nIn use: %u, capacity: %u (allocated at startup)", tooltip, std::min(value, capacity), capacity);
-						}
-					};
-
-					GpuVersion::RenderingBudgets& budgets = GpuVersion::renderingBudgets;
-					budgetSlider("Cut points##budget", budgets.points, OocSimLodSettings::MAX_NB_RENDERED_POINTS,
-						"Points budget of the nodes of the cut (drawn from the host rendering buffers)");
-					ImGui::SameLine();
-					budgetSlider("Large points##budget", budgets.large_points, OocSimLodSettings::MAX_NB_RENDERED_LARGE_POINTS,
-						"Points budget of the large nodes (above the cut)");
-
-					budgetSlider("Cut voxels##budget", budgets.voxels, OocSimLodSettings::MAX_NB_RENDERED_VOXELS,
-						"Voxels budget of the nodes of the cut");
-					ImGui::SameLine();
-					budgetSlider("Side voxels##budget", budgets.side_voxels, OocSimLodSettings::MAX_NB_RENDERED_SIDE_VOXELS,
-						"Voxels budget of the out-of-view fallback (voxels of the large nodes in the octants outside the view)");
-					ImGui::SameLine();
-					if(ImGui::Button("Max##budget")){
-						budgets.points = OocSimLodSettings::MAX_NB_RENDERED_POINTS;
-						budgets.large_points = OocSimLodSettings::MAX_NB_RENDERED_LARGE_POINTS;
-						budgets.voxels = OocSimLodSettings::MAX_NB_RENDERED_VOXELS;
-						budgets.side_voxels = OocSimLodSettings::MAX_NB_RENDERED_SIDE_VOXELS;
+				{ // Level of detail of the octree (see RenderInterface.h): every node is drawn whole; these
+				  // only choose how fine the nodes are, the render cache memory is allocated at startup
+					ImGui::SetNextItemWidth(150.0f);
+					ImGui::SliderFloat("Voxel size##lod", &CuRastSettings::lodVoxelPixelSize, 0.5f, 8.0f, "%.1f px",
+						ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+					if(ImGui::IsItemHovered()){
+						ImGui::SetTooltip("Target level of detail: a node is refined (its children drawn instead of its voxels)\n"
+							"while its voxels would be larger than this on screen. 1 px: the voxels look like points");
 					}
-					if(ImGui::IsItemHovered()){ ImGui::SetTooltip("Set every budget back to its capacity"); }
+					ImGui::SameLine();
+					ImGui::SetNextItemWidth(150.0f);
+					float budget_percent = 100.0f * CuRastSettings::lodBudgetFraction;
+					if(ImGui::SliderFloat("Cache budget##lod", &budget_percent, 5.0f, 90.0f, "%.0f %%", ImGuiSliderFlags_AlwaysClamp)){
+						CuRastSettings::lodBudgetFraction = budget_percent / 100.0f;
+					}
+					if(ImGui::IsItemHovered()){
+						const double cache_mb = double(OocSimLodSettings::RENDER_CACHE_BYTES) / (1024.0 * 1024.0);
+						ImGui::SetTooltip("Share of the render cache (%.0f MB) the drawn nodes may take.\n"
+							"Beyond it the level of detail gets coarser (uniformly on screen), never partial nodes", cache_mb);
+					}
+
+					ImGui::Checkbox("Prefetch##lod", &CuRastSettings::lodPrefetch);
+					if(ImGui::IsItemHovered()){
+						ImGui::SetTooltip("Also stream the next level of detail and the nodes just outside the view\n"
+							"(only while the render cache has room)");
+					}
+					ImGui::SameLine();
+					ImGui::Checkbox("Freeze LOD##lod", &CuRastSettings::freezeVisibleNodes);
+					if(ImGui::IsItemHovered()){
+						ImGui::SetTooltip("Keep the level of detail of the current camera (debug): nothing is requested meanwhile");
+					}
+					ImGui::SameLine();
+					ImGui::BeginDisabled(!CuRastSettings::showBoundingBoxes);
+					ImGui::Checkbox("Requested boxes##lod", &CuRastSettings::showVisibleNodes);
+					ImGui::EndDisabled();
+					if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
+						ImGui::SetTooltip("With the bounding boxes: also the nodes requested by the level of detail (blue)\n"
+							"Drawn nodes: green refined, yellow whole, red whole with voxels larger than the target, "
+							"orange refined with children loading, magenta whole with children drawn where its voxels miss them");
+					}
 				}
 				endSection();
 

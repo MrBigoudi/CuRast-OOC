@@ -250,7 +250,7 @@ static string formatDuration(double seconds){
 
 /// The overlay: the few values to watch while a cloud loads (every other value is in the Stats widget)
 ///  - points / voxels of the nodes being updated (resident on the device),
-///  - points / voxels in the rendering buffers (visible),
+///  - points / voxels drawn (whole nodes of the level of detail),
 ///  - points / voxels of the whole octree,
 ///  - the points left to load (progress bar) and the loading rate
 void CuRast::makeDirectStats(){
@@ -273,10 +273,25 @@ void CuRast::makeDirectStats(){
 		auto row = [](const char* label, uint64_t points, uint64_t voxels){
 			return format("{:<10}{:>16L} points {:>14L} voxels", label, points, voxels);
 		};
+		// Renderer: what is drawn, the render cache, the streaming (see renderer.h)
+		const RendererStats& render_stats = OctreeRenderer::stats;
+		const CRenderStats& lod = render_stats.device;
+		const double page_mb = double(RENDER_PAGE_BYTES) / (1024.0 * 1024.0);
 		vector<string> lines = {
 			row("Updating", GpuVersionUI::currentNbPoints, GpuVersionUI::currentNbVoxels),
-			row("Visible", GpuVersionUI::visNbPoints, GpuVersionUI::visNbVoxels),
+			row("Drawn", lod.nb_drawn_points, lod.nb_drawn_voxels),
 			row("Total", GpuVersionUI::nbTotalPoints, GpuVersionUI::nbTotalVoxels),
+			format("{:<10}{:>7.0f} / {:.0f} MB   {} nodes drawn ({} coarse, {} forced)   voxels <= {:.1f} px",
+				"Cache", double(lod.nb_used_pages) * page_mb, double(lod.nb_pages) * page_mb,
+				lod.nb_drawn_nodes, lod.nb_drawn_coarse_nodes, lod.nb_drawn_forced,
+				lod.threshold / float(OocSimLodSettings::GRID_SIZE_PER_DIMENSION)),
+			format("{:<10}{} octants where a node's voxels miss its child's   voxels lost: {} (MAX_VOXELS_PER_NODE)",
+				"Coverage", lod.nb_deficient_octants, lod.nb_dropped_voxels),
+			format("{:<10}{:.1f} / {:.1f} M used (peak {:.1f} M)   samples dropped: {}   updates cache keeps {}",
+				"Bricks", double(lod.bricks_used) * 1e-6, double(lod.bricks_total) * 1e-6, double(lod.bricks_peak) * 1e-6,
+				lod.nb_dropped_cells, lod.updates_cache_kept),
+			format("{:<10}{:>7.1f} MB/s   {} requests   {} nodes loading",
+				"Stream", render_stats.upload_bytes_per_second / (1024.0 * 1024.0), lod.nb_requests, render_stats.nb_nodes_in_flight),
 		};
 
 		// Loading: progress bar of the points of the dropped files, then the rate

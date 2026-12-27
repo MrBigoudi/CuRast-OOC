@@ -667,6 +667,12 @@ void kernel_simlod_count_split_part_4_reset(){
         globalVariables.isDoneIterating = true;
     }
     globalVariables.nbSpillingNodes = 0;
+
+    // The spilled points are out of their former leaves until they are inserted: drawn from the spilled
+    // buffer meanwhile (the update may continue in a later frame)
+    if(globalVariables.nbSpilledPoints > 0){
+        globalVariables.areSpilledPointsPending = true;
+    }
 }
 
 
@@ -1136,4 +1142,13 @@ void kernel_simlod_insertion_part_2_filling(){
         __nv_atomic_add(&globalVariables.nbTotalVoxels, 1ull, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
         __nv_atomic_add(&globalVariables.currentNbVoxels, 1ull, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
     }
+}
+
+
+
+/// Run on a single thread, right after `kernel_simlod_insertion_part_2_filling': the spilled points are
+/// in their new leaves, they are drawn from there from now on
+extern "C" __global__
+void kernel_simlod_insertion_part_3_done(){
+    globalVariables.areSpilledPointsPending = false;
 }

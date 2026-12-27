@@ -3,6 +3,7 @@
 // To define them only once
 __device__ CGlobalVariables globalVariables;
 __device__ CMemoryAllocator globalAllocator;
+__device__ CRenderCache renderCache;
 
 
 /// Run on floor("NB SMs" * "Max threads per SM" / "Max threads per block") blocks of size "Max threads per block"

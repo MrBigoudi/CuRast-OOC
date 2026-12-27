@@ -204,6 +204,15 @@ void kernel_bottom_up_update_part_2_instancing(){
 		addNewVoxelsFromPoints(new_parent, new_parent_aabb, cur_child->points);
 		addNewVoxelsFromVoxels(new_parent, new_parent_aabb,
 			globalVariables.relationshipMap[cur_child->aabb_index].aabb, cur_child->voxels);
+		// Only the device part of the child is sampled: if it had evicted data (on the host), the voxels
+		// of the new parent don't cover it. The renderer then refines the new parent as soon as possible
+		// (its child is drawn instead of these voxels)
+		const CGlobalVariables::Relationship& child_relationship = globalVariables.relationshipMap[cur_child->aabb_index];
+		if(child_relationship.points_stored > 0 || child_relationship.voxels_stored > 0
+			|| globalVariables.getFlag(cur_child->aabb_index, CFlagHasIncompleteVoxels)
+		){
+			globalVariables.setFlagSync(parent_aabb_index, CFlagHasIncompleteVoxels);
+		}
 
 		// Update the AABB maps
         globalVariables.relationshipMap[parent_aabb_index].aabb = new_parent_aabb;

@@ -119,17 +119,16 @@ void OocSimLodSettings::init_ui_params(){
     CuRastSettings::bruteForceRendering = BRUTE_FORCE_RENDERING_AT_STARTUP;
     DEBUG_LOD_TO_RENDER_AT_STARTUP = init_field<int32_t>("DEBUG_LOD_TO_RENDER_AT_STARTUP", -1);
     CuRastSettings::debugLodToRender = DEBUG_LOD_TO_RENDER_AT_STARTUP;
-    VOXELS_POINTS_PER_AXIS_AT_STARTUP = init_field<int32_t>("VOXELS_POINTS_PER_AXIS_AT_STARTUP", 1);
-    CuRastSettings::voxelsPointsPerAxis = VOXELS_POINTS_PER_AXIS_AT_STARTUP;
-    MIN_PIXEL_SPAN_AT_STARTUP = init_field<float>("MIN_PIXEL_SPAN_AT_STARTUP", 64.);
-    CuRastSettings::minPixelSpan = MIN_PIXEL_SPAN_AT_STARTUP;
+    LOD_VOXEL_PIXEL_SIZE_AT_STARTUP = std::max(0.25f, init_field<float>("LOD_VOXEL_PIXEL_SIZE_AT_STARTUP", 1.0f));
+    CuRastSettings::lodVoxelPixelSize = LOD_VOXEL_PIXEL_SIZE_AT_STARTUP;
     USE_VOXELS_DEBUG_COLOR_AT_STARTUP = init_field<bool>("USE_VOXELS_DEBUG_COLOR_AT_STARTUP", false);
     // Color mode at startup: the voxel debug colors, or the colors (see `CColorMode')
     CuRastSettings::colorMode = USE_VOXELS_DEBUG_COLOR_AT_STARTUP ? int(ColorModeVoxelDebug) : int(ColorModeOriginal);
     USE_AUTO_FREE_OLD_OCTREE_ON_GPU_AT_STARTUP = init_field<bool>("USE_AUTO_FREE_OLD_OCTREE_ON_GPU_AT_STARTUP", true);
     CuRastSettings::autoFreeOldOctreeMemoryOnGPU = USE_AUTO_FREE_OLD_OCTREE_ON_GPU_AT_STARTUP;
     // The toml entry is `DISPLAY_VISIBLE_NODES_AABB_AT_STARTUP' (it used to be read under another
-    // name, so the toml value was ignored; the old name is still read as a fallback)
+    // name, so the toml value was ignored; the old name is still read as a fallback): boxes of the
+    // nodes requested by the level of detail
     DISPLAY_VISIBLE_NODES_AABB_AT_STARTUP = init_field<bool>("DISPLAY_VISIBLE_NODES_AABB_AT_STARTUP",
         init_field<bool>("DIFFERENTIATE_VISIBLE_NODES_AABB_AT_STARTUP", false));
     CuRastSettings::showVisibleNodes = DISPLAY_VISIBLE_NODES_AABB_AT_STARTUP;
@@ -153,13 +152,14 @@ void OocSimLodSettings::init_batch_sizes(){
 void OocSimLodSettings::init_octree_properties(){
     /// Octree properties
     MAX_POINTS_PER_LEAF = init_field<uint32_t>("MAX_POINTS_PER_LEAF", 50'000);
+    MAX_VOXELS_PER_NODE = std::max(MAX_POINTS_PER_LEAF, init_field<uint32_t>("MAX_VOXELS_PER_NODE", 4u * MAX_POINTS_PER_LEAF));
     LRU_UPDATES_CACHE_SIZE = init_field<uint32_t>("LRU_UPDATES_CACHE_SIZE", 128);
-    LRU_VISIBILITY_CACHE_SIZE = init_field<uint32_t>("LRU_VISIBILITY_CACHE_SIZE", 512);
     LRU_CPU_CACHE_SIZE = init_field<uint32_t>("LRU_CPU_CACHE_SIZE", 2048);
     NB_ALLOCABLE_CHUNKS = init_field<uint32_t>("NB_ALLOCABLE_CHUNKS", 32'000);
     NB_ALLOCABLE_GRIDS = init_field<uint32_t>("NB_ALLOCABLE_GRIDS", 2048);
     NB_ALLOCABLE_OCCUPANCY_BRICKS = init_field<uint32_t>("NB_ALLOCABLE_OCCUPANCY_BRICKS", 1'048'576);
     NB_ALLOCABLE_NODES = init_field<uint32_t>("NB_ALLOCABLE_NODES", 2048);
+    DISK_IO_THREADS = init_field<uint32_t>("DISK_IO_THREADS", 0);
 }
 
 
@@ -171,10 +171,6 @@ void OocSimLodSettings::init_gpu_version_buffers(){
     MAX_NB_BACKLOG_VOXELS = init_field<uint32_t>("MAX_NB_BACKLOG_VOXELS", 1'000'000);
 
     MAX_NB_VOXELS_CHUNKS_TO_EXCHANGE = init_field<uint32_t>("MAX_NB_VOXELS_CHUNKS_TO_EXCHANGE", 256);
-    MAX_NB_RENDERED_POINTS = init_field<uint32_t>("MAX_NB_RENDERED_POINTS", 1'000'000);
-    MAX_NB_RENDERED_VOXELS = init_field<uint32_t>("MAX_NB_RENDERED_VOXELS", 1'000'000);
-    MAX_NB_RENDERED_LARGE_POINTS = init_field<uint32_t>("MAX_NB_RENDERED_LARGE_POINTS", 8'388'608);
-    MAX_NB_RENDERED_SIDE_VOXELS = init_field<uint32_t>("MAX_NB_RENDERED_SIDE_VOXELS", 8'388'608);
     MAX_NB_COUNT_SPLIT_ITERATION = init_field<uint32_t>("MAX_NB_COUNT_SPLIT_ITERATION", 8);
 }
 
@@ -191,7 +187,7 @@ void OocSimLodSettings::init_automatic_sizing(){
     BACKLOG_VOXELS_PER_UPDATE_POINT = init_field<double>("BACKLOG_VOXELS_PER_UPDATE_POINT", 1.0);
     CHUNKS_FILL_RATIO = init_field<double>("CHUNKS_FILL_RATIO", 0.75);
     GRIDS_PER_RESIDENT_NODE = init_field<double>("GRIDS_PER_RESIDENT_NODE", 1.0);
-    OCCUPANCY_BRICKS_PER_RESIDENT_NODE = init_field<double>("OCCUPANCY_BRICKS_PER_RESIDENT_NODE", 256.0);
+    OCCUPANCY_BRICKS_PER_RESIDENT_NODE = init_field<double>("OCCUPANCY_BRICKS_PER_RESIDENT_NODE", 1024.0);
     INNER_NODES_FRACTION = init_field<double>("INNER_NODES_FRACTION", 0.3);
     NODES_PER_RESIDENT_NODE = init_field<double>("NODES_PER_RESIDENT_NODE", 4.0);
     TRANSIENT_NODES_PER_UPDATE_LEAF = init_field<double>("TRANSIENT_NODES_PER_UPDATE_LEAF", 6.0);
@@ -201,25 +197,24 @@ void OocSimLodSettings::init_automatic_sizing(){
 }
 
 void OocSimLodSettings::init_rendering(){
-    /// Rendering
+    /// Rendering (see RenderInterface.h)
+    constexpr double MB = 1024.0 * 1024.0;
+    RENDER_CACHE_BYTES = uint64_t(std::max(64.0, init_field<double>("RENDER_CACHE_MB", 2048.0)) * MB);
+    RENDER_UPLOAD_BYTES = uint64_t(std::max(4.0, init_field<double>("RENDER_UPLOAD_MB", 32.0)) * MB);
+    RENDER_MAX_REQUESTS = std::max(64u, init_field<uint32_t>("RENDER_MAX_REQUESTS", 8'192));
+    LOD_MAX_NODES = std::max(1024u, init_field<uint32_t>("LOD_MAX_NODES", 1'048'576));
+    LOD_CACHE_BUDGET_FRACTION = std::clamp(init_field<double>("LOD_CACHE_BUDGET_FRACTION", 0.75), 0.05, 0.95);
+    CuRastSettings::lodBudgetFraction = float(LOD_CACHE_BUDGET_FRACTION);
+    LOD_CACHE_RESERVE_FRACTION = std::clamp(init_field<double>("LOD_CACHE_RESERVE_FRACTION", 0.10), 0.01, 0.5);
+    LOD_GUARD_BAND = std::max(1.0f, init_field<float>("LOD_GUARD_BAND", 1.3f));
+    LOD_NEXT_LEVEL_FACTOR = std::clamp(init_field<float>("LOD_NEXT_LEVEL_FACTOR", 0.5f), 0.0f, 1.0f);
+    LOD_MAX_VOXEL_PIXEL_SIZE = std::max(0.5f, init_field<float>("LOD_MAX_VOXEL_PIXEL_SIZE", 4.0f));
+    LOD_COVERAGE_CHECKS_PER_FRAME = std::clamp(init_field<uint32_t>("LOD_COVERAGE_CHECKS_PER_FRAME", 64), 1u, 4096u);
+    STREAM_IO_THREADS = init_field<uint32_t>("STREAM_IO_THREADS", 0);
     VOXEL_SPLAT_SCALE = init_field<float>("VOXEL_SPLAT_SCALE", 1.0f);
     VOXEL_SPLAT_MAX_PIXELS = init_field<uint32_t>("VOXEL_SPLAT_MAX_PIXELS", 32);
     DRAW_PENDING_BATCHES = init_field<bool>("DRAW_PENDING_BATCHES", true);
     PENDING_BATCHES_MAX_POINTS = init_field<uint32_t>("PENDING_BATCHES_MAX_POINTS", 0);
-    EVICTION_RETAIN_BUDGET_FRACTION = init_field<double>("EVICTION_RETAIN_BUDGET_FRACTION", 0.25);
-    EVICTION_RETAIN_NB_PASSES = std::max(1u, init_field<uint32_t>("EVICTION_RETAIN_NB_PASSES", 16));
-    MAX_EVICTION_COVERAGE_WAIT_SECONDS = init_field<double>("MAX_EVICTION_COVERAGE_WAIT_SECONDS", 5.0);
-}
-
-void OocSimLodSettings::init_visibility(){
-    /// Visibility
-    VIS_MIN_SHARE_FRACTION = init_field<double>("VIS_MIN_SHARE_FRACTION", 0.0);
-    VIS_DISTANCE_EXPONENT = init_field<double>("VIS_DISTANCE_EXPONENT", 3.0);
-    VIS_DISTANCE_FLOOR_FRACTION = init_field<double>("VIS_DISTANCE_FLOOR_FRACTION", 0.01);
-    VIS_RAM_CACHE_MAX_BYTES = uint64_t(init_field<double>("VIS_RAM_CACHE_MAX_MB", 1024.0) * 1024.0 * 1024.0);
-    VIS_RAM_CACHE_MIN_KEEP = init_field<uint32_t>("VIS_RAM_CACHE_MIN_KEEP", 1024);
-    VIS_MAX_PAUSE_SECONDS = init_field<double>("VIS_MAX_PAUSE_SECONDS", 0.5);
-    DISK_IO_THREADS = init_field<uint32_t>("DISK_IO_THREADS", 0);
 }
 
 void OocSimLodSettings::init_loader(){
@@ -334,8 +329,8 @@ std::string mb(double bytes){
 /// they run out together, as late as possible, instead of one of them first.
 ///
 /// The memory model only uses quantities known at startup. The values of the toml file act as:
-///  - targets that are reduced when they don't fit: rendering budgets, MAX_BATCHES_PER_OCTREE_UPDATE,
-///    MAX_NB_NODES_TO_EXCHANGE, VIS_RAM_CACHE_MAX_MB, PREVIEW_POINTS_PER_REGION
+///  - targets that are reduced when they don't fit: RENDER_CACHE_MB, MAX_BATCHES_PER_OCTREE_UPDATE,
+///    MAX_NB_NODES_TO_EXCHANGE, PREVIEW_POINTS_PER_REGION
 ///  - a floor: MAX_NB_NODES (it depends on the dataset size, that can't be known here)
 ///  - inputs: MAX_POINTS_PER_LEAF, MAX_POINTS_PER_BATCHES, MAX_NB_VOXELS_CHUNKS_TO_EXCHANGE, the
 ///    preview size, and the AUTOMATIC SIZING section
@@ -350,23 +345,18 @@ void OocSimLodSettings::init_default(){
     // the modules and their static data are then already taken). The requested values are captured at
     // the first call: the second one starts from them, not from the values derived by the first one
     struct Requested {
-        uint32_t rendered_points;
-        uint32_t rendered_large_points;
-        uint32_t rendered_voxels;
-        uint32_t rendered_side_voxels;
+        uint64_t render_cache_bytes;
         uint32_t batches_per_update;
         uint32_t nodes_to_exchange;
         uint32_t max_nb_nodes;
-        uint64_t vis_ram_cache;
         uint32_t preview_points_per_region;
         uint32_t overview_buffer_points;
         uint32_t overview_mesh_vertices;
     };
     static const Requested requested = {
-        MAX_NB_RENDERED_POINTS, MAX_NB_RENDERED_LARGE_POINTS,
-        MAX_NB_RENDERED_VOXELS, MAX_NB_RENDERED_SIDE_VOXELS,
+        RENDER_CACHE_BYTES,
         MAX_BATCHES_PER_OCTREE_UPDATE, MAX_NB_NODES_TO_EXCHANGE, MAX_NB_NODES,
-        VIS_RAM_CACHE_MAX_BYTES, PREVIEW_POINTS_PER_REGION, OVERVIEW_BUFFER_MAX_POINTS,
+        PREVIEW_POINTS_PER_REGION, OVERVIEW_BUFFER_MAX_POINTS,
         OVERVIEW_MESH_MAX_VERTICES
     };
 
@@ -408,6 +398,9 @@ void OocSimLodSettings::init_default(){
     // is half a point, see `CVoxel')
     const double leaf_chunks = std::ceil(leaf / NB_POINTS_PER_CHUNK);
     const double leaf_voxel_chunks = std::ceil(leaf / NB_VOXELS_PER_CHUNK);
+    // Voxels a node may keep (`MAX_VOXELS_PER_NODE'): its host buffer, its exchange slots, its render cache entry
+    const double node_voxels = double(std::max(MAX_VOXELS_PER_NODE, MAX_POINTS_PER_LEAF));
+    const double node_voxel_chunks = std::ceil(node_voxels / NB_VOXELS_PER_CHUNK);
     const double point_bytes = sizeof(CPoint);
     // A point once it left the device octree (exchange buffers, retained copies, host cache, files):
     // packed in the box of its node (`CPackedPoint')
@@ -430,31 +423,25 @@ void OocSimLodSettings::init_default(){
     // (`spilledChunksCounter' + `spillingChunks')
     const double node_bytes = sizeof(COctreeNode) + sizeof(uint32_t) + sizeof(COctreeNode*)
         + sizeof(CAllocationPlan) + sizeof(CIdAABB) + sizeof(COctreeNode*) + sizeof(uint32_t) + sizeof(CChunk*);
-    // Node id (`MAX_NB_NODES'): `relationshipMap', `nodesFlags', the visibility lists (points and
-    // voxels: list, temporary list, priority), the two child masks and `temporaryIdBuffer'
-    const double node_id_bytes = sizeof(CGlobalVariables::Relationship) + sizeof(uint32_t)
-        + 2.0 * (2.0 * sizeof(CIdAABB) + sizeof(float)) + 2.0 * sizeof(uint8_t) + sizeof(CIdAABB);
-    // Rendering budget element: the two published buffers (double buffering) + the retained copies of
-    // the evicted nodes (a fraction of the budgets, see `EVICTION_RETAIN_BUDGET_FRACTION'; packed
-    // points): 34 bytes per point, 18 per voxel
-    // (+ the tiles of the node of every rendered point, see below: per node / per level colors)
-    const double rendered_point_bytes = 2.0 * point_bytes + EVICTION_RETAIN_BUDGET_FRACTION * packed_point_bytes
-        + 2.0 * sizeof(uint32_t) / double(RENDERED_VOXELS_TILE_SIZE);
-    const double rendered_voxel_bytes = (2.0 + EVICTION_RETAIN_BUDGET_FRACTION) * voxel_bytes;
-    // Node of the rendered voxels: one segment per node drawn (at most one per node id, at most one
-    // per voxel) and one tile entry per RENDERED_VOXELS_TILE_SIZE voxels, double buffered
-    const double rendered_voxel_segment_bytes = 2.0 * sizeof(CVoxelSegment);
-    const double rendered_voxel_tile_bytes = 2.0 * sizeof(uint32_t) / double(RENDERED_VOXELS_TILE_SIZE);
+    // Node id (`MAX_NB_NODES'): `relationshipMap', `nodesFlags', `temporaryIdBuffer' and the per node
+    // arrays of the renderer (render cache entry, resident slot and its frame, last frame drawn, coverage
+    // and its version)
+    const double node_id_bytes = sizeof(CGlobalVariables::Relationship) + sizeof(uint32_t) + sizeof(CIdAABB)
+        + 6.0 * sizeof(uint32_t);
+    // Render cache page: the page, its slot in the free stack, and an entry (at most one per page: an
+    // entry holds at least a page) with its page table and its slot in the free stack
+    const double render_pages_per_entry = std::ceil(leaf / RENDER_POINTS_PER_PAGE) + std::ceil(node_voxels / RENDER_VOXELS_PER_PAGE);
+    const double render_page_bytes = RENDER_PAGE_BYTES + sizeof(uint32_t)
+        + sizeof(CRenderEntry) + render_pages_per_entry * sizeof(uint32_t) + sizeof(uint32_t);
     // Exchanged node: its points (whole chunks), its voxels for the store and for the load (the voxel
     // chunks are capped like in `GpuVersion::initConstraints'; their cells also give the occupancy
     // grid), the small per-slot arrays (ids, parents, AABBs, children, counters, pointers, eviction
     // snapshot, `temporaryNodeBuffer') and its retained entries
-    const double exchanged_voxel_chunks = std::min<double>(MAX_NB_VOXELS_CHUNKS_TO_EXCHANGE, leaf_voxel_chunks);
+    const double exchanged_voxel_chunks = std::min<double>(MAX_NB_VOXELS_CHUNKS_TO_EXCHANGE, node_voxel_chunks);
     const double exchanged_node_bytes = leaf_chunks * NB_POINTS_PER_CHUNK * packed_point_bytes
         + exchanged_voxel_chunks * NB_VOXELS_PER_CHUNK * 2.0 * voxel_bytes
         + 2.0 * sizeof(CIdAABB) + sizeof(CAABB) + 3.0 * sizeof(uint32_t) + 3.0 * sizeof(void*)
-        + sizeof(CIdAABB) + 2.0 * sizeof(uint32_t) + sizeof(COctreeNode*)
-        + EVICTION_RETAIN_NB_PASSES * sizeof(CEvictedRetainEntry);
+        + sizeof(COctreeNode*);
     // Point of an octree update: its slot in the batches + its memoised leaf (`memoizedBatchPointsNodes')
     const double batch_point_bytes = point_bytes + sizeof(uint32_t);
     // Spilled point: `spilledPoints' + `memoizedSpilledPointsNodes' (+ a spilling chunk per 1024 points)
@@ -488,30 +475,25 @@ void OocSimLodSettings::init_default(){
     const double usable = std::max(0.0, DEVICE_AVAILABLE_MEMORY - reserve);
 
     // ===================================================================================================
-    // 3. Rendering budgets (MAX_NB_RENDERED_*): the toml values, scaled down if they don't fit
+    // 3. Rendering (see RenderInterface.h): the render cache (RENDER_CACHE_MB, scaled down if it doesn't
+    //    fit) and the buffers of the level of detail, of the requests and of the uploads
     // ===================================================================================================
-    // The budgets are a quality choice and they cost memory whatever the dataset: 25M + 8M points and
-    // as many voxels take 1.7 GB (34 bytes per point, 18 per voxel). They get at most
-    // RENDERING_MEMORY_FRACTION (25%) of the usable memory: on a 16 GB card the toml values fit as they
-    // are; on an 8 GB card they are scaled to about 70% of them, which keeps several points per pixel
-    // at 1080p while leaving most of the memory to the octree. The four budgets are scaled together
-    // (their ratios are a rendering choice) and kept multiples of 1024
-    const double requested_rendered_bytes =
-        rendered_point_bytes * (double(requested.rendered_points) + requested.rendered_large_points)
-        + (rendered_voxel_bytes + rendered_voxel_tile_bytes) * (double(requested.rendered_voxels) + requested.rendered_side_voxels);
-    const double rendering_scale = (requested_rendered_bytes > 0.0)
-        ? std::min(1.0, RENDERING_MEMORY_FRACTION * usable / requested_rendered_bytes)
+    // The render cache holds the stored part of the nodes drawn (whole nodes): the larger it is, the finer
+    // the level of detail can be everywhere on screen, and the fewer nodes are read again from the disk.
+    // It gets at most RENDERING_MEMORY_FRACTION (25%) of the usable memory, its other buffers included
+    // (a few tens of MB). At least 64 MB: the level of detail always fits (it gets coarser instead)
+    const double lod_nodes = double(LOD_MAX_NODES);
+    const double render_fixed_memory = lod_nodes * (sizeof(CLodNode) + sizeof(CDrawItem))
+        + double(RENDER_MAX_REQUESTS) * sizeof(CRenderRequest)
+        + double(RENDER_NB_UPLOAD_SLOTS) * double(RENDER_UPLOAD_BYTES);
+    const double render_cache_fit = std::max(64.0 * MB, RENDERING_MEMORY_FRACTION * usable - render_fixed_memory);
+    const double render_cache_scale = (requested.render_cache_bytes > 0)
+        ? std::min(1.0, render_cache_fit / double(requested.render_cache_bytes))
         : 1.0;
-    auto scaleBudget = [&](uint32_t budget){
-        return toU32(std::max<uint64_t>(budget > 0 ? 1024 : 0, roundDown(budget * rendering_scale, 1024)));
-    };
-    MAX_NB_RENDERED_POINTS = scaleBudget(requested.rendered_points);
-    MAX_NB_RENDERED_LARGE_POINTS = scaleBudget(requested.rendered_large_points);
-    MAX_NB_RENDERED_VOXELS = scaleBudget(requested.rendered_voxels);
-    MAX_NB_RENDERED_SIDE_VOXELS = scaleBudget(requested.rendered_side_voxels);
-    const double rendered_voxels = double(MAX_NB_RENDERED_VOXELS) + MAX_NB_RENDERED_SIDE_VOXELS;
-    double rendering_memory = rendered_point_bytes * (double(MAX_NB_RENDERED_POINTS) + MAX_NB_RENDERED_LARGE_POINTS)
-        + (rendered_voxel_bytes + rendered_voxel_tile_bytes) * rendered_voxels;
+    const uint64_t render_pages = std::max<uint64_t>(1024,
+        uint64_t(double(requested.render_cache_bytes) * render_cache_scale) / RENDER_PAGE_BYTES);
+    RENDER_CACHE_BYTES = render_pages * RENDER_PAGE_BYTES;
+    double rendering_memory = render_fixed_memory + double(render_pages) * render_page_bytes;
 
     // ===================================================================================================
     // 4. Node ids (MAX_NB_NODES): a power of 2, NODE_IDS_MEMORY_FRACTION of the usable memory
@@ -534,10 +516,6 @@ void OocSimLodSettings::init_default(){
         std::clamp<uint64_t>(derived_ids, MIN_AUTOMATIC_NODE_IDS, MAX_AUTOMATIC_NODE_IDS)
     ));
     const double node_ids_memory = MAX_NB_NODES * node_id_bytes;
-    // The segments of the rendered voxels and points (see 3.) are bounded by the node ids as well
-    rendering_memory += rendered_voxel_segment_bytes * std::max(1.0, std::min(double(MAX_NB_NODES), rendered_voxels));
-    const double rendered_points = double(MAX_NB_RENDERED_POINTS) + MAX_NB_RENDERED_LARGE_POINTS;
-    rendering_memory += rendered_voxel_segment_bytes * std::max(1.0, std::min(double(MAX_NB_NODES), rendered_points));
 
     // ===================================================================================================
     // 5. Exchange (MAX_NB_NODES_TO_EXCHANGE): the toml value, reduced to EXCHANGE_MEMORY_FRACTION
@@ -633,10 +611,12 @@ void OocSimLodSettings::init_default(){
     //    for surfaces (4 children each), more for sparse or linear data, and the cache keeps the
     //    ancestors first: a table is cheap (1/16 of the former 256 KB dense grid), so there is one per
     //    resident node, GRIDS_PER_RESIDENT_NODE = 1.0, and the table pool can't run out first. A surface
-    //    crossing an inner node takes ~300-500 bricks: OCCUPANCY_BRICKS_PER_RESIDENT_NODE = 256 (16 KB
-    //    per resident node, ~500 bricks per inner node at 50% inner nodes). The former dense grids took
-    //    0.6 x 256 KB = 154 KB per resident node, the maps take 32 KB. If the bricks run out anyway,
-    //    the cells are not recorded and the nodes flagged incomplete (their children are drawn): no error
+    //    crossing an inner node takes ~300-500 bricks, vegetation, relief and walls many more (up to
+    //    4096), and the cache keeps the ancestors first (most resident nodes can be inner nodes):
+    //    OCCUPANCY_BRICKS_PER_RESIDENT_NODE = 1024 (68 KB per resident node, ~7% of its pools). If the
+    //    bricks run low anyway, the updates cache keeps fewer nodes (their bricks come back before the next
+    //    update); if they run out, the voxels are lost for good in those nodes (holes in the coarse levels:
+    //    the overlay counts them, raise this value)
     //  - node slots: NODES_PER_RESIDENT_NODE = 4. A node slot costs ~1/70 of a chunk, so the node
     //    pool is made too large to ever be the first one to run out
     //
@@ -721,18 +701,13 @@ void OocSimLodSettings::init_default(){
     // of the physical memory, and to half of what is available at startup. The cache is a cache: a
     // smaller one only means more disk reads, never a failure (the pool holds exactly the cache and
     // the two exchange passes). Multiple of 256, at least 256 nodes
-    const double host_node_bytes = leaf * (packed_point_bytes + voxel_bytes);
+    const double host_node_bytes = leaf * packed_point_bytes + node_voxels * voxel_bytes;
     const double host_cache_budget = std::min(HOST_CACHE_MEMORY_FRACTION * HOST_TOTAL_MEMORY, 0.5 * HOST_AVAILABLE_MEMORY);
     const double host_cache_nodes = host_cache_budget / host_node_bytes - 2.0 * MAX_NB_NODES_TO_EXCHANGE;
     LRU_CPU_CACHE_SIZE = toU32(std::max<uint64_t>(256, roundDown(host_cache_nodes, 256)));
-    // The RAM cache of the visibility updates (regular memory): the toml value, at most 10% of the
-    // physical memory
-    VIS_RAM_CACHE_MAX_BYTES = std::min<uint64_t>(requested.vis_ram_cache, uint64_t(0.10 * HOST_TOTAL_MEMORY));
-    // Other host memory, for the breakdown: pinned staging of the rendering buffers, pinned preview,
-    // per node id arrays (parents, AABBs, mutex, visible lists: ~100 bytes)
+    // Other host memory, for the breakdown: pinned staging of the uploads of the renderer
     const double host_cache_memory = (double(LRU_CPU_CACHE_SIZE) + 2.0 * MAX_NB_NODES_TO_EXCHANGE) * host_node_bytes;
-    const double host_staging_memory = point_bytes * (double(MAX_NB_RENDERED_POINTS) + MAX_NB_RENDERED_LARGE_POINTS)
-        + voxel_bytes * rendered_voxels;
+    const double host_staging_memory = double(RENDER_NB_UPLOAD_SLOTS) * double(RENDER_UPLOAD_BYTES);
 
     // ===================================================================================================
     // Breakdown (printed by `display')
@@ -741,7 +716,7 @@ void OocSimLodSettings::init_default(){
     memoryPlan = format(
         "{}"
         "    device available {} | reserve {} | usable {}\n"
-        "    - rendering buffers   {}  (budgets x{:.2f} of the toml values)\n"
+        "    - rendering           {}  (render cache {} pages: x{:.2f} of the toml value)\n"
         "    - node ids            {}  ({} ids)\n"
         "    - exchange            {}  ({} nodes)\n"
         "    - loader preview      {}\n"
@@ -750,10 +725,10 @@ void OocSimLodSettings::init_default(){
         "    - octree update       {}  ({} batches, {} spilling points, {} backlog voxels)\n"
         "    - pools               {}  (cache {} + transient {} nodes: {} chunks, {} occupancy maps + {} bricks, {} nodes)\n"
         "    planned {} | left for the reserve {}\n"
-        "    host: pinned cache {} ({} nodes), pinned rendering staging {}, visibility RAM cache {}",
+        "    host: pinned cache {} ({} nodes), pinned upload staging {}",
         is_simulated ? format("    SIMULATED {} GB card\n", SIMULATED_DEVICE_MEMORY_GB) : std::string(),
         mb(DEVICE_AVAILABLE_MEMORY), mb(reserve), mb(usable),
-        mb(rendering_memory), rendering_scale,
+        mb(rendering_memory), render_pages, render_cache_scale,
         mb(node_ids_memory), MAX_NB_NODES,
         mb(exchange_memory), MAX_NB_NODES_TO_EXCHANGE,
         mb(preview_memory),
@@ -762,7 +737,7 @@ void OocSimLodSettings::init_default(){
         mb(update_memory), MAX_BATCHES_PER_OCTREE_UPDATE, MAX_NB_SPILLING_POINTS, MAX_NB_BACKLOG_VOXELS,
         mb(pools_memory), LRU_UPDATES_CACHE_SIZE, transient, NB_ALLOCABLE_CHUNKS, NB_ALLOCABLE_GRIDS, NB_ALLOCABLE_OCCUPANCY_BRICKS, NB_ALLOCABLE_NODES,
         mb(planned), mb(DEVICE_AVAILABLE_MEMORY - planned),
-        mb(host_cache_memory), LRU_CPU_CACHE_SIZE, mb(host_staging_memory), mb(double(VIS_RAM_CACHE_MAX_BYTES))
+        mb(host_cache_memory), LRU_CPU_CACHE_SIZE, mb(host_staging_memory)
     );
 }
 
@@ -778,7 +753,6 @@ void OocSimLodSettings::init(){
     init_gpu_version_buffers();
     init_automatic_sizing();
     init_rendering();
-    init_visibility();
     init_loader();
 
     // Called again by `GpuVersion::init' once its kernels are loaded, with the memory measured again
@@ -841,13 +815,14 @@ void OocSimLodSettings::display(){
     println("");
     println("Octree properties:");
     println("    - MAX_POINTS_PER_LEAF: {}", MAX_POINTS_PER_LEAF);
+    println("    - MAX_VOXELS_PER_NODE: {}", MAX_VOXELS_PER_NODE);
     println("    - LRU_UPDATES_CACHE_SIZE: {}", LRU_UPDATES_CACHE_SIZE);
-    println("    - LRU_VISIBILITY_CACHE_SIZE: {}", LRU_VISIBILITY_CACHE_SIZE);
     println("    - LRU_CPU_CACHE_SIZE: {}", LRU_CPU_CACHE_SIZE);
     println("    - NB_ALLOCABLE_CHUNKS: {}", NB_ALLOCABLE_CHUNKS);
     println("    - NB_ALLOCABLE_GRIDS: {}", NB_ALLOCABLE_GRIDS);
     println("    - NB_ALLOCABLE_OCCUPANCY_BRICKS: {}", NB_ALLOCABLE_OCCUPANCY_BRICKS);
     println("    - NB_ALLOCABLE_NODES: {}", NB_ALLOCABLE_NODES);
+    println("    - DISK_IO_THREADS: {}", DISK_IO_THREADS);
 
     println("");
     println("GPU version properties:");
@@ -856,10 +831,6 @@ void OocSimLodSettings::display(){
     println("    - MAX_NB_SPILLING_POINTS: {}", MAX_NB_SPILLING_POINTS);
     println("    - MAX_NB_BACKLOG_VOXELS: {}", MAX_NB_BACKLOG_VOXELS);
     println("    - MAX_NB_VOXELS_CHUNKS_TO_EXCHANGE: {}", MAX_NB_VOXELS_CHUNKS_TO_EXCHANGE);
-    println("    - MAX_NB_RENDERED_POINTS: {}", MAX_NB_RENDERED_POINTS);
-    println("    - MAX_NB_RENDERED_VOXELS: {}", MAX_NB_RENDERED_VOXELS);
-    println("    - MAX_NB_RENDERED_LARGE_POINTS: {}", MAX_NB_RENDERED_LARGE_POINTS);
-    println("    - MAX_NB_RENDERED_SIDE_VOXELS: {}", MAX_NB_RENDERED_SIDE_VOXELS);
     println("    - MAX_NB_COUNT_SPLIT_ITERATION: {}", MAX_NB_COUNT_SPLIT_ITERATION);
 
     println("");
@@ -889,23 +860,21 @@ void OocSimLodSettings::display(){
 
     println("");
     println("Rendering:");
+    println("    - RENDER_CACHE_BYTES: {} ({:.1f} MB, {} pages)", RENDER_CACHE_BYTES, double(RENDER_CACHE_BYTES) / (1024.0 * 1024.0), RENDER_CACHE_BYTES / RENDER_PAGE_BYTES);
+    println("    - RENDER_UPLOAD_BYTES: {} ({:.1f} MB) x {}", RENDER_UPLOAD_BYTES, double(RENDER_UPLOAD_BYTES) / (1024.0 * 1024.0), RENDER_NB_UPLOAD_SLOTS);
+    println("    - RENDER_MAX_REQUESTS: {}", RENDER_MAX_REQUESTS);
+    println("    - LOD_MAX_NODES: {}", LOD_MAX_NODES);
+    println("    - LOD_CACHE_BUDGET_FRACTION: {}", LOD_CACHE_BUDGET_FRACTION);
+    println("    - LOD_CACHE_RESERVE_FRACTION: {}", LOD_CACHE_RESERVE_FRACTION);
+    println("    - LOD_GUARD_BAND: {}", LOD_GUARD_BAND);
+    println("    - LOD_NEXT_LEVEL_FACTOR: {}", LOD_NEXT_LEVEL_FACTOR);
+    println("    - LOD_MAX_VOXEL_PIXEL_SIZE: {}", LOD_MAX_VOXEL_PIXEL_SIZE);
+    println("    - LOD_COVERAGE_CHECKS_PER_FRAME: {}", LOD_COVERAGE_CHECKS_PER_FRAME);
+    println("    - STREAM_IO_THREADS: {}", STREAM_IO_THREADS);
     println("    - VOXEL_SPLAT_SCALE: {}", VOXEL_SPLAT_SCALE);
     println("    - VOXEL_SPLAT_MAX_PIXELS: {}", VOXEL_SPLAT_MAX_PIXELS);
     println("    - DRAW_PENDING_BATCHES: {}", DRAW_PENDING_BATCHES);
     println("    - PENDING_BATCHES_MAX_POINTS: {}", PENDING_BATCHES_MAX_POINTS);
-    println("    - EVICTION_RETAIN_BUDGET_FRACTION: {}", EVICTION_RETAIN_BUDGET_FRACTION);
-    println("    - EVICTION_RETAIN_NB_PASSES: {}", EVICTION_RETAIN_NB_PASSES);
-    println("    - MAX_EVICTION_COVERAGE_WAIT_SECONDS: {}", MAX_EVICTION_COVERAGE_WAIT_SECONDS);
-
-    println("");
-    println("Visibility:");
-    println("    - VIS_MIN_SHARE_FRACTION: {}", VIS_MIN_SHARE_FRACTION);
-    println("    - VIS_DISTANCE_EXPONENT: {}", VIS_DISTANCE_EXPONENT);
-    println("    - VIS_DISTANCE_FLOOR_FRACTION: {}", VIS_DISTANCE_FLOOR_FRACTION);
-    println("    - VIS_RAM_CACHE_MAX_BYTES: {} ({:.1f} MB)", VIS_RAM_CACHE_MAX_BYTES, double(VIS_RAM_CACHE_MAX_BYTES) / (1024.0 * 1024.0));
-    println("    - VIS_RAM_CACHE_MIN_KEEP: {}", VIS_RAM_CACHE_MIN_KEEP);
-    println("    - VIS_MAX_PAUSE_SECONDS: {}", VIS_MAX_PAUSE_SECONDS);
-    println("    - DISK_IO_THREADS: {}", DISK_IO_THREADS);
 
     println("");
     println("Loader:");
@@ -963,8 +932,7 @@ void OocSimLodSettings::display(){
     println("    - SHOW_BOUNDING_BOXES_AT_STARTUP: {}", SHOW_BOUNDING_BOXES_AT_STARTUP);
     println("    - BRUTE_FORCE_RENDERING_AT_STARTUP: {}", BRUTE_FORCE_RENDERING_AT_STARTUP);
     println("    - DEBUG_LOD_TO_RENDER_AT_STARTUP: {}", DEBUG_LOD_TO_RENDER_AT_STARTUP);
-    println("    - VOXELS_POINTS_PER_AXIS_AT_STARTUP: {}", VOXELS_POINTS_PER_AXIS_AT_STARTUP);
-    println("    - MIN_PIXEL_SPAN_AT_STARTUP: {}", MIN_PIXEL_SPAN_AT_STARTUP);
+    println("    - LOD_VOXEL_PIXEL_SIZE_AT_STARTUP: {}", LOD_VOXEL_PIXEL_SIZE_AT_STARTUP);
     println("    - USE_VOXELS_DEBUG_COLOR_AT_STARTUP: {}", USE_VOXELS_DEBUG_COLOR_AT_STARTUP);
     println("    - USE_AUTO_FREE_OLD_OCTREE_ON_GPU_AT_STARTUP: {}", USE_AUTO_FREE_OLD_OCTREE_ON_GPU_AT_STARTUP);
     println("    - DISPLAY_VISIBLE_NODES_AABB_AT_STARTUP: {}", DISPLAY_VISIBLE_NODES_AABB_AT_STARTUP);

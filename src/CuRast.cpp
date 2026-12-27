@@ -112,6 +112,7 @@ void CuRast::inputHandling(){
 
 
 #include "ooc_structures/loader.h"
+#include "ooc_structures/renderer.h"
 
 void CuRast::drawGUI() {
 

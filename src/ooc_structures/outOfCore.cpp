@@ -57,10 +57,26 @@ void ChunkSerializable::deserialize(
     file.close();
 }
 
+template <typename TElement>
+uint32_t ChunkSerializable::readRange(
+    const std::string& filepath, uint32_t first, uint32_t nb_elements, TElement* elements
+){
+    if(nb_elements == 0){return 0;}
+    ifstream file(filepath, ios::binary);
+    if(!file.is_open()){return 0;}
+    file.seekg(static_cast<std::streamoff>(uint64_t(first) * sizeof(TElement)));
+    if(!file){return 0;}
+    file.read(reinterpret_cast<char*>(elements), static_cast<std::streamsize>(uint64_t(nb_elements) * sizeof(TElement)));
+    const uint64_t nb_bytes = uint64_t(std::max<std::streamsize>(file.gcount(), 0));
+    return static_cast<uint32_t>(nb_bytes / sizeof(TElement));
+}
+
 template void ChunkSerializable::serialize<CPackedPoint>(const std::string&, const CPackedPoint*, uint32_t, uint32_t);
 template void ChunkSerializable::serialize<CVoxel>(const std::string&, const CVoxel*, uint32_t, uint32_t);
 template void ChunkSerializable::deserialize<CPackedPoint>(const std::string&, CPackedPoint*, uint32_t, const std::string&);
 template void ChunkSerializable::deserialize<CVoxel>(const std::string&, CVoxel*, uint32_t, const std::string&);
+template uint32_t ChunkSerializable::readRange<CPackedPoint>(const std::string&, uint32_t, uint32_t, CPackedPoint*);
+template uint32_t ChunkSerializable::readRange<CVoxel>(const std::string&, uint32_t, uint32_t, CVoxel*);
 
 
 
@@ -84,7 +100,7 @@ void OctreeNodeSerializable::serialize(
     const CIdAABB id = node->node.aabb_index;
 
     // Store points (only the new ones: the file is append-only; no file is opened for nothing),
-    // packed as the device evicted them (`CPackedPoint')
+    // packed as the device evicted them (`CPackedPoint', 12 bytes)
     {
         uint32_t nb_old_points = node->node.points_last_stored;
         uint32_t nb_new_points = node->node.points_counter - nb_old_points;
@@ -131,7 +147,7 @@ void OctreeNodeSerializable::attach(HostStorageNode* node, const CIdAABB& aabb_i
 
     // The host buffers hold MAX_POINTS_PER_LEAF elements: a larger node would be written past them
     if(entry.points_counter > OocSimLodSettings::MAX_POINTS_PER_LEAF
-        || entry.voxels_counter > OocSimLodSettings::MAX_POINTS_PER_LEAF
+        || entry.voxels_counter > OocSimLodSettings::MAX_VOXELS_PER_NODE
     ){
         println("FATAL: attach, node {} has {} points / {} voxels, host buffers hold {}",
             aabb_index, entry.points_counter, entry.voxels_counter, OocSimLodSettings::MAX_POINTS_PER_LEAF
