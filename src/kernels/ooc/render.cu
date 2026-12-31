@@ -1228,11 +1228,20 @@ void kernel_lod_cut(CLodSettings settings){
         // Forcing within the budget (next frames): above ~30% of it, only the larger misses are forced
         const float forced = float(renderCache.forcedPages);
         const float budget = float(max(settings.budget_pages, 1u));
+        // The scales found over the budget are not revisited (a clump of misses of one size can cross
+        // both bounds in one step: the scale, and the forced nodes with it, would alternate every frame).
+        // A moving camera changes the sizes on screen: that memory fades (x1.25 in ~11 frames)
         if(!settings.is_frozen){
+            if(settings.view_changed){
+                renderCache.forceScaleFloor /= 1.02f;
+                if(renderCache.forceScaleFloor < 1.0f){ renderCache.forceScaleFloor = 0.0f; }
+            }
             if(forced > 0.30f * budget){
+                renderCache.forceScaleFloor = fmaxf(renderCache.forceScaleFloor, renderCache.forceScale);
                 renderCache.forceScale = fminf(renderCache.forceScale * 1.25f, 1.0e6f);
             } else if(forced < 0.15f * budget){
-                renderCache.forceScale = fmaxf(renderCache.forceScale / 1.25f, 1.0f);
+                const float lower = fmaxf(renderCache.forceScale / 1.25f, 1.0f);
+                if(lower > renderCache.forceScaleFloor){ renderCache.forceScale = lower; }
             }
         }
         renderCache.stats.forced_pages = renderCache.forcedPages;

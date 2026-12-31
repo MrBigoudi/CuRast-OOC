@@ -331,6 +331,8 @@ constexpr uint32_t OCCUPANCY_BRICK_WORDS = OCCUPANCY_BRICK_DIM * OCCUPANCY_BRICK
 constexpr uint32_t OCCUPANCY_MAP_DIM = OocSimLodSettings::GRID_SIZE_PER_DIMENSION / OCCUPANCY_BRICK_DIM;
 constexpr uint32_t OCCUPANCY_MAP_SLOTS = OCCUPANCY_MAP_DIM * OCCUPANCY_MAP_DIM * OCCUPANCY_MAP_DIM;
 constexpr uint32_t OCCUPANCY_EMPTY_SLOT = 0xFFFFFFFFu;
+/// A slot being installed (claimed by one thread, which publishes its brick or EMPTY within the same call)
+constexpr uint32_t OCCUPANCY_PENDING_SLOT = 0xFFFFFFFEu;
 
 struct COccupancyBrick {
 	/// Bit (x & 7) + 8 * ((y & 7) + 8 * (z & 7)): a word holds one z-layer, 8 cells in x by 4 in y
@@ -809,14 +811,6 @@ struct CGlobalVariables {
 	bool isDoneStoring = true;
 	bool isDoneIterating = true;
 
-	/// Occupancy bricks lost by a race (two warps installing the same slot at once: the loser's brick,
-	/// still zero, is kept here and given back to the pool by `kernel_occupancy_flush_returned', a
-	/// kernel of its own: a pool is never pushed to while it is popped from)
-	uint32_t* occupancyReturnedBricks = nullptr;
-	uint32_t nbOccupancyReturnedBricks = 0;
-	uint32_t maxNbOccupancyReturnedBricks = 0;
-	/// Diagnostics: bricks the returned list could not hold (leaked), cells not recorded (pool empty)
-	uint32_t nbOccupancyBricksLeaked = 0;
 	/// Voxel samples not recorded for lack of a brick (a point counts once per node it fails in): the
 	/// voxels of those cells are lost for good in those nodes, drawn as rectangular holes
 	uint32_t nbOccupancyCellsDropped = 0;

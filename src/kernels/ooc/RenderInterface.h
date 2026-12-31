@@ -184,7 +184,7 @@ struct CLodSettings {
 	uint32_t hold_frames = 300;         // a child drawn in the last frames is held until its pair is checked
 	float max_threshold = 512.0f;       // the budget never relaxes the threshold above it (voxels of at most
 	                                    // LOD_MAX_VOXEL_PIXEL_SIZE pixels): beyond, the budget is exceeded
-	uint32_t padding = 0;
+	uint32_t view_changed = 0;          // the camera (view or projection) changed since the last frame
 };
 
 /// Read back by the host every frame (overlay, stats)
@@ -305,9 +305,13 @@ struct CRenderCache {
 	uint32_t nbDeficientOctants = 0;           // since the start
 	CCoverageCheck* coverageChecksLater = nullptr;
 	// Forcing within the budget: the forced nodes may take ~30% of it. Above, only the larger misses are
-	// forced (`forceScale' grows), below it comes back (to 1). The voxels lost by the octree (overlay)
+	// forced (`forceScale' grows), below it comes back (to 1), but never to a scale found over the budget
+	// (`forceScaleFloor', forgotten slowly while the camera moves): with a static camera the forced set
+	// settles instead of oscillating. The voxels lost by the octree (overlay)
 	uint32_t forcedPages = 0;                  // this frame
 	float forceScale = 1.0f;
+	float forceScaleFloor = 0.0f;              // largest scale found over the budget (0: none)
+	uint32_t paddingForce = 0;
 	uint32_t nbDroppedVoxels = 0;              // since the start (eviction pass, `MAX_VOXELS_PER_NODE')
 	uint32_t bricksPeak = 0;                   // occupancy bricks in use, at most so far
 
@@ -323,7 +327,7 @@ struct CRenderCache {
 // raw copies of the device global)
 static_assert(sizeof(CLodSettings) == 192, "CLodSettings must have the same layout on the host and the device");
 static_assert(sizeof(CRenderStats) == 144, "CRenderStats must have the same layout on the host and the device");
-static_assert(sizeof(CRenderCache) == 3240, "CRenderCache must have the same layout on the host and the device");
+static_assert(sizeof(CRenderCache) == 3248, "CRenderCache must have the same layout on the host and the device");
 #ifndef __CUDACC_RTC__
-static_assert(offsetof(CRenderCache, stats) == 3096, "CRenderCache must have the same layout on the host and the device");
+static_assert(offsetof(CRenderCache, stats) == 3104, "CRenderCache must have the same layout on the host and the device");
 #endif

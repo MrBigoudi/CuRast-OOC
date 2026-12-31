@@ -98,6 +98,10 @@ glm::mat4 frozenView = glm::mat4(1.0f);
 glm::mat4 frozenProj = glm::mat4(1.0f);
 glm::vec3 frozenCameraPos = glm::vec3(0.0f);
 
+/// Camera of the last level of detail (`CLodSettings::view_changed')
+glm::mat4 lastLodView = glm::mat4(0.0f);
+glm::mat4 lastLodProj = glm::mat4(0.0f);
+
 /// Settings of the frame (kernel parameters)
 CRenderTarget renderingTarget = {};
 CRenderingSettings renderingSettings = {};
@@ -481,6 +485,10 @@ void OctreeRenderer::launchLevelOfDetail(){
     lodSettings.proj = hasFrozenCamera ? frozenProj : renderingTarget.proj;
     lodSettings.camera_pos = hasFrozenCamera ? frozenCameraPos : renderingTarget.camera_pos;
     lodSettings.is_frozen = hasFrozenCamera ? 1u : 0u;
+    // Camera moved (or resized) since the last frame: the forcing may revisit smaller scales
+    lodSettings.view_changed = (lodSettings.view != lastLodView || lodSettings.proj != lastLodProj) ? 1u : 0u;
+    lastLodView = lodSettings.view;
+    lastLodProj = lodSettings.proj;
 
     // Target: voxels of at most `lodVoxelPixelSize' pixels, i.e. nodes of at most GRID x that on screen
     lodSettings.pixel_scale = std::fabs(lodSettings.proj[1][1]) * 0.5f * float(renderingTarget.height);

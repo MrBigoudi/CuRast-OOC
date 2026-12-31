@@ -512,26 +512,6 @@ void kernel_prepare_store_part_4_updating_levels(){
     }
 }
 
-/// Give the occupancy bricks lost by an installation race back to their pool (see occupancy.cuh). Launched
-/// alone, before the eviction pass: no brick is popped meanwhile. One block
-extern "C" __global__
-void kernel_occupancy_flush_returned(){
-    auto block = cg::this_thread_block();
-    const uint32_t thread_id = block.thread_rank();
-    const uint32_t nb_threads = block.num_threads();
-    const uint32_t nb_returned = min(globalVariables.nbOccupancyReturnedBricks, globalVariables.maxNbOccupancyReturnedBricks);
-    for(uint32_t i = thread_id; i < nb_returned; i += nb_threads){
-        // Never written: still zero, as the pool wants it
-        globalAllocator.bricksAllocator->deallocate(occupancyBrick(globalVariables.occupancyReturnedBricks[i]));
-    }
-    __syncthreads();
-    if(thread_id == 0){
-        globalVariables.nbOccupancyReturnedBricks = 0;
-    }
-}
-
-
-
 /// Run on floor("NB SMs" * "Max threads per SM" / "Max threads per block") blocks of size "Max threads per block"
 extern "C" __global__
 void kernel_prepare_store_part_0_check_stored(){

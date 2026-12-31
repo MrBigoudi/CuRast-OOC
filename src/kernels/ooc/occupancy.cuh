@@ -6,15 +6,20 @@
 //     slot  = (x >> 3) + 16 * ((y >> 3) + 16 * (z >> 3))   -> map->slots[slot]: brick index or empty
 //     bit   = (x & 7)  +  8 * ((y & 7)  +  8 * (z & 7))    -> bricks[index].words[bit >> 5], bit & 31
 //
-// Lock-free: no thread ever waits for another one (Pascal has no independent thread scheduling, a lane
-// spinning on a lock held by a lane of its own warp would hang). The only event that needs care is the
-// first cell of a brick: the brick is installed with one compare-and-swap of its slot
-//  - the lanes of a warp asking for the same slot elect one leader (one brick popped per warp)
-//  - two warps installing the same slot at once: the loser takes the winner's brick, and its own (still
-//    zero) goes to `occupancyReturnedBricks', given back to the pool by `kernel_occupancy_flush_returned'
-//    (a pool is never pushed to in a kernel that pops from it)
+// Installing a brick (the first cell of a brick): its slot is claimed first (EMPTY -> PENDING, one
+// compare-and-swap), and only the claimer pops a brick and publishes it (or EMPTY again if the pool is
+// empty). So a slot never costs more than one brick, however many warps want it at the same instant
+// (when a batch reaches a new region, every warp walking down the octree asks for the same slots of all
+// the nodes on its path: the old allocate-then-CAS scheme popped one brick per warp there, and the losers'
+// bricks were only given back at the next eviction pass, or lost when they overflowed the returned list)
+//  - the lanes of a warp asking for the same slot elect one leader
+//  - a leader that finds the slot PENDING waits for it, but only after every claim of its own warp is
+//    published (`active.sync()'), and a claimer publishes without waiting for anything: the slot is held
+//    by a lane of another warp that is about to publish. Safe without independent thread scheduling
+//    (Pascal: a lane never waits for a lane of its own warp)
 //  - no brick left in the pool: the cell is not recorded (`OccupancyNotRecorded'), the caller drops the
 //    voxel and flags the node (`CFlagHasIncompleteVoxels': its children are drawn instead). No error
+// PENDING never outlives a kernel (a claimer publishes before it returns)
 //
 // The bricks are zero in their pool, so a brick is usable as soon as its index is visible
 
@@ -30,40 +35,36 @@ __device__ __forceinline__ COccupancyBrick* occupancyBrick(uint32_t brick_index)
     return globalAllocator.bricksAllocator->allocated_memory + brick_index;
 }
 
-/// A brick installed by another warp first: its own goes back to the pool later (never lost silently)
-__device__ __forceinline__ void occupancyReturnBrick(uint32_t brick_index){
-    const uint32_t position = __nv_atomic_fetch_add(&globalVariables.nbOccupancyReturnedBricks, 1u,
-        __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-    if(position < globalVariables.maxNbOccupancyReturnedBricks){
-        globalVariables.occupancyReturnedBricks[position] = brick_index;
-    } else {
-        __nv_atomic_add(&globalVariables.nbOccupancyBricksLeaked, 1u, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-    }
-}
-
 /// Brick of a slot, installed if the slot is empty; OCCUPANCY_EMPTY_SLOT if no brick is available
 __device__ __forceinline__ uint32_t occupancyGetOrInstallBrick(COccupancyMap* map, uint32_t slot){
     uint32_t* entry = &map->slots[slot];
     const uint32_t brick = __nv_atomic_load_n(entry, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
-    if(brick != OCCUPANCY_EMPTY_SLOT){ return brick; }
+    if(brick < OCCUPANCY_PENDING_SLOT){ return brick; }
 
-    // First cell of the brick: the lanes of this warp installing the same slot share one brick
+    // Empty or being installed: the lanes of this warp asking for the same slot share one leader
     auto active = cooperative_groups::coalesced_threads();
     auto group = warp_compat::labeled_partition(active, reinterpret_cast<uint64_t>(entry));
-    uint32_t installed = OCCUPANCY_EMPTY_SLOT;
+    uint32_t installed = OCCUPANCY_PENDING_SLOT;
     if(group.thread_rank() == 0){
-        COccupancyBrick* fresh = globalAllocator.bricksAllocator->tryAllocate();
-        if(fresh){
-            const uint32_t fresh_index = static_cast<uint32_t>(fresh - globalAllocator.bricksAllocator->allocated_memory);
-            const uint32_t previous = atomicCAS(entry, OCCUPANCY_EMPTY_SLOT, fresh_index);
-            if(previous == OCCUPANCY_EMPTY_SLOT){
-                installed = fresh_index;
-            } else {
-                installed = previous;              // another warp was first
-                occupancyReturnBrick(fresh_index);
-            }
+        // Claim the slot: the only thread that pops a brick for it
+        const uint32_t previous = atomicCAS(entry, OCCUPANCY_EMPTY_SLOT, OCCUPANCY_PENDING_SLOT);
+        if(previous == OCCUPANCY_EMPTY_SLOT){
+            COccupancyBrick* fresh = globalAllocator.bricksAllocator->tryAllocate();
+            installed = fresh
+                ? static_cast<uint32_t>(fresh - globalAllocator.bricksAllocator->allocated_memory)
+                : OCCUPANCY_EMPTY_SLOT;   // pool empty: the slot is free again (a later sample retries)
+            __nv_atomic_store_n(entry, installed, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
         } else {
-            // Pool empty: another warp may have installed it meanwhile
+            installed = previous;         // installed, or claimed by another warp (PENDING)
+        }
+    }
+    // Every claim of this warp is published before any of its lanes waits for another warp's
+    active.sync();
+    if(group.thread_rank() == 0){
+        while(installed == OCCUPANCY_PENDING_SLOT){
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(32);
+#endif
             installed = __nv_atomic_load_n(entry, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
         }
     }
@@ -92,7 +93,7 @@ __device__ __forceinline__ COccupancyResult occupancyTestAndSet(COccupancyMap* m
 __device__ __forceinline__ void occupancyReleaseBricks(COccupancyMap* map, uint32_t thread_id, uint32_t nb_threads){
     for(uint32_t slot = thread_id; slot < OCCUPANCY_MAP_SLOTS; slot += nb_threads){
         const uint32_t brick = map->slots[slot];
-        if(brick == OCCUPANCY_EMPTY_SLOT){ continue; }
+        if(brick >= OCCUPANCY_PENDING_SLOT){ continue; }   // empty (PENDING never outlives a kernel)
         COccupancyBrick* pooled = occupancyBrick(brick);
         for(uint32_t w = 0; w < OCCUPANCY_BRICK_WORDS; w++){ pooled->words[w] = 0u; }
         globalAllocator.bricksAllocator->deallocate(pooled);
