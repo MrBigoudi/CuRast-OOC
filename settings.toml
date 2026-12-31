@@ -392,7 +392,7 @@ OVERVIEW_MESH_DEPTH_BIAS = 0.02
 ### until every drop is retired. 4M batches of 1M points = 4000 billion points (512 KB)
 OVERVIEW_MESH_MAX_BATCH_IDS = 4_194_304
 ### Draw the overview surface at startup (also in the toolbar)
-OVERVIEW_MESH_DRAW = true
+OVERVIEW_MESH_DRAW = false
 ### Order in which the files of a drop are read for the overview (also in the toolbar, Overview section):
 ###   "as_dropped"   (folder order: a dataset tiled by name fills tile after tile)
 ###   "shuffled"     (random: the whole area fills evenly, denser and denser)

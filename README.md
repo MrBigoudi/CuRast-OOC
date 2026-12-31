@@ -72,7 +72,7 @@ Create a build directory via cmake and build the software:
 ```
 cmake -DCMAKE_BUILD_TYPE=Release -B build
 make -C build
-./build/CuRast
+LC_ALL=C ./build/CuRast
 ```
 
 For legacy hardware:
